@@ -1,13 +1,15 @@
 """
-Forward Forecast — Expectations Investing Engine
-Streamlit UI
+Forward Forecast: Expectations Investing engine (Streamlit UI).
 """
-import streamlit as st
+from html import escape
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import streamlit as st
 
-from engine import fetch_data, compute_model, fair_value_at_growth
+from engine import (DEFAULT_ERP, compute_model, fair_value_at_growth, fetch_data,
+                    UnsupportedCompanyError)
 
 # ── page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -67,46 +69,54 @@ footer{visibility:hidden;}
 </style>
 """, unsafe_allow_html=True)
 
-
 # ── formatters ────────────────────────────────────────────────────────────────
+
+CCY = "$"   # replaced with the stock's currency once data is loaded
+
 
 def _v(v):
     return v is not None and not (isinstance(v, float) and np.isnan(v))
 
+
 def pct(v, d=1, sign=True):
     if not _v(v): return "N/A"
-    return f"{'+' if (sign and v>0) else ''}{v*100:.{d}f}%"
+    return f"{'+' if (sign and v > 0) else ''}{v*100:.{d}f}%"
+
 
 def pct0(v, d=1):
-    if not _v(v): return "N/A"
-    return f"{v*100:.{d}f}%"
+    return f"{v*100:.{d}f}%" if _v(v) else "N/A"
+
 
 def bn(v):
     if not _v(v): return "N/A"
-    if abs(v)>=1e12: return f"${v/1e12:.2f}T"
-    if abs(v)>=1e9:  return f"${v/1e9:.2f}B"
-    if abs(v)>=1e6:  return f"${v/1e6:.2f}M"
-    return f"${v:,.0f}"
+    sign = "-" if v < 0 else ""
+    a = abs(v)
+    if a >= 1e12: return f"{sign}{CCY}{a/1e12:.2f}T"
+    if a >= 1e9:  return f"{sign}{CCY}{a/1e9:.2f}B"
+    if a >= 1e6:  return f"{sign}{CCY}{a/1e6:.2f}M"
+    return f"{sign}{CCY}{a:,.0f}"
+
 
 def px(v):
-    return f"${v:,.2f}" if _v(v) else "N/A"
+    return f"{CCY}{v:,.2f}" if _v(v) else "N/A"
+
 
 def fx(v, d=1):
     return f"{v:.{d}f}x" if _v(v) else "N/A"
 
-def num(v, d=1):
-    return f"{v:.{d}f}" if _v(v) else "N/A"
 
-
-# ── KPI card ──────────────────────────────────────────────────────────────────
-
-def kpi(col, label, value, sub="", color=""):
+def kpi(col, label, value, sub=""):
     col.markdown(f"""
     <div class='kpi-card'>
       <div class='kpi-label'>{label}</div>
-      <div class='kpi-value' style='{"color:"+color if color else ""}'>{value}</div>
+      <div class='kpi-value'>{value}</div>
       <div class='kpi-sub'>{sub}</div>
     </div>""", unsafe_allow_html=True)
+
+
+def chart_title(text):
+    st.markdown("<div style='color:#4b5563;font-size:.68rem;font-weight:700;letter-spacing:.1em;"
+                f"text-transform:uppercase;margin-bottom:.4rem'>{text}</div>", unsafe_allow_html=True)
 
 
 # ── chart builders ────────────────────────────────────────────────────────────
@@ -116,113 +126,71 @@ _CHART_LAYOUT = dict(
     font=dict(family="Inter", color="#94a3b8", size=11),
     margin=dict(l=8, r=8, t=8, b=8),
 )
+_PCT_AXIS = dict(gridcolor="#1a1a2e", zeroline=True, zerolinecolor="#374151", ticksuffix="%")
 
 
-def _bar_colors(labels, values, base_label="Base TTM"):
-    cols = []
-    for lbl, v in zip(labels, values):
-        if not _v(v):       cols.append("#374151")
-        elif lbl == base_label or "Base" in lbl: cols.append("#818cf8")
-        elif v > 0.25:      cols.append("#f87171")
-        elif v < 0:         cols.append("#94a3b8")
-        else:               cols.append("#34d399")
-    return cols
-
-
-def chart_margin_sensitivity(labels, values):
-    colors  = _bar_colors(labels, values)
-    y_vals  = [v * 100 if _v(v) else 0 for v in values]
-    txt     = [pct(v) for v in values]
-    fig = go.Figure(go.Bar(x=labels, y=y_vals, text=txt, textposition="outside",
+def chart_sensitivity(labels, values, base_idx=2):
+    colors = []
+    for i, v in enumerate(values):
+        if not _v(v):       colors.append("#374151")
+        elif i == base_idx: colors.append("#818cf8")
+        elif v > 0.25:      colors.append("#f87171")
+        elif v < 0:         colors.append("#94a3b8")
+        else:               colors.append("#34d399")
+    fig = go.Figure(go.Bar(x=labels, y=[v * 100 if _v(v) else 0 for v in values],
+                           text=[pct(v) for v in values], textposition="outside",
                            marker_color=colors, marker_line_width=0))
-    fig.update_layout(**_CHART_LAYOUT, height=280,
-                      yaxis=dict(gridcolor="#1a1a2e", zeroline=True,
-                                 zerolinecolor="#374151", ticksuffix="%"),
-                      xaxis=dict(gridcolor="rgba(0,0,0,0)"))
+    fig.update_layout(**_CHART_LAYOUT, height=280, yaxis=_PCT_AXIS,
+                      xaxis=dict(gridcolor="rgba(0,0,0,0)", type="category"))
     return fig
 
 
-def chart_wacc_sensitivity(labels, values):
-    colors  = _bar_colors(labels, values, base_label="Base")
-    y_vals  = [v * 100 if _v(v) else 0 for v in values]
-    txt     = [pct(v) for v in values]
-    fig = go.Figure(go.Bar(x=labels, y=y_vals, text=txt, textposition="outside",
-                           marker_color=colors, marker_line_width=0))
-    fig.update_layout(**_CHART_LAYOUT, height=280,
-                      yaxis=dict(gridcolor="#1a1a2e", zeroline=True,
-                                 zerolinecolor="#374151", ticksuffix="%"),
-                      xaxis=dict(gridcolor="rgba(0,0,0,0)"))
-    return fig
-
-
-def chart_cagr_compare(implied, cagr3, cagr5):
-    cats = ["Implied (7yr)", "3-Yr Actual", "5-Yr Actual"]
-    vals = [implied, cagr3, cagr5]
-    cols = ["#818cf8", "#34d399", "#22d3ee"]
+def chart_cagr_compare(items):
     fig = go.Figure()
-    for cat, v, col in zip(cats, vals, cols):
+    for (cat, v), col in zip(items, ["#818cf8", "#34d399", "#22d3ee"]):
         if _v(v):
-            fig.add_trace(go.Bar(x=[cat], y=[v * 100], text=[pct(v)],
-                                 textposition="outside",
-                                 marker_color=col, marker_line_width=0,
-                                 showlegend=False))
-    fig.update_layout(**_CHART_LAYOUT, height=280, barmode="group",
-                      yaxis=dict(gridcolor="#1a1a2e", zeroline=True,
-                                 zerolinecolor="#374151", ticksuffix="%"),
+            fig.add_trace(go.Bar(x=[cat], y=[v * 100], text=[pct(v)], textposition="outside",
+                                 marker_color=col, marker_line_width=0, showlegend=False))
+    fig.update_layout(**_CHART_LAYOUT, height=280, yaxis=_PCT_AXIS,
                       xaxis=dict(gridcolor="rgba(0,0,0,0)"))
     return fig
 
 
 def chart_projections(projections):
-    years   = [r["Year"] for r in projections]
-    fcff    = [r["FCFF"] / 1e9 if r["FCFF"] is not None else 0 for r in projections]
-    pv_fcff = [r["PV_FCFF"] / 1e9 if r["PV_FCFF"] is not None else 0 for r in projections]
-
-    colors_fcff = ["#c084fc" if y == "Terminal" else "#818cf8" for y in years]
-    colors_pv   = ["#7c3aed" if y == "Terminal" else "#4338ca" for y in years]
-
+    years = [r["Year"] for r in projections]
+    fcff = [r["FCFF"] / 1e9 for r in projections]
+    pv = [r["PV_FCFF"] / 1e9 for r in projections]
     fig = go.Figure()
-    fig.add_trace(go.Bar(name="FCFF", x=years, y=fcff, marker_color=colors_fcff,
-                         marker_line_width=0, text=[f"${v:.1f}B" for v in fcff],
-                         textposition="outside"))
-    fig.add_trace(go.Bar(name="PV of FCFF", x=years, y=pv_fcff, marker_color=colors_pv,
-                         marker_line_width=0, text=[f"${v:.1f}B" for v in pv_fcff],
-                         textposition="outside"))
+    fig.add_trace(go.Bar(name="FCFF", x=years, y=fcff, marker_line_width=0,
+                         marker_color=["#c084fc" if y == "Terminal" else "#818cf8" for y in years],
+                         text=[f"{v:.1f}B" for v in fcff], textposition="outside"))
+    fig.add_trace(go.Bar(name="PV of FCFF", x=years, y=pv, marker_line_width=0,
+                         marker_color=["#7c3aed" if y == "Terminal" else "#4338ca" for y in years],
+                         text=[f"{v:.1f}B" for v in pv], textposition="outside"))
     fig.update_layout(**_CHART_LAYOUT, height=310, barmode="group",
-                      legend=dict(orientation="h", y=1.08, x=0,
-                                  font=dict(size=10), bgcolor="rgba(0,0,0,0)"),
-                      yaxis=dict(gridcolor="#1a1a2e", zeroline=True,
-                                 zerolinecolor="#374151", ticksuffix="B"),
+                      legend=dict(orientation="h", y=1.08, x=0, font=dict(size=10),
+                                  bgcolor="rgba(0,0,0,0)"),
+                      yaxis=dict(gridcolor="#1a1a2e", zeroline=True, zerolinecolor="#374151",
+                                 tickprefix=CCY, ticksuffix="B"),
                       xaxis=dict(gridcolor="rgba(0,0,0,0)"))
     return fig
 
 
-def chart_heatmap(m_labels, w_labels, matrix):
-    z    = [[round(v, 1) if not np.isnan(v) else None for v in row] for row in matrix]
-    txt  = [[f"{v:.1f}%" if v is not None else "N/A" for v in row] for row in z]
-
+def chart_heatmap(m_labels, w_labels, matrix, anchor):
+    """Diverging around `anchor` (historical growth): green below it, red above it."""
+    z = [[round(v * 100, 1) if _v(v) else None for v in row] for row in matrix]
+    txt = [[f"{v:.1f}%" if v is not None else "N/A" for v in row] for row in z]
     fig = go.Figure(go.Heatmap(
-        z=z, x=m_labels, y=w_labels,
-        text=txt, texttemplate="%{text}",
-        colorscale=[
-            [0.0,  "#166534"], [0.25, "#15803d"],
-            [0.45, "#eab308"], [0.65, "#dc2626"],
-            [1.0,  "#7f1d1d"],
-        ],
-        showscale=True,
-        colorbar=dict(
-            title=dict(text="Implied CAGR %", font=dict(size=10, color="#94a3b8")),
-            tickfont=dict(size=9, color="#94a3b8"),
-            thickness=12, len=0.8,
-        ),
+        z=z, x=m_labels, y=w_labels, text=txt, texttemplate="%{text}",
+        zmid=anchor * 100 if _v(anchor) else None,
+        colorscale=[[0.0, "#166534"], [0.3, "#15803d"], [0.5, "#eab308"],
+                    [0.7, "#dc2626"], [1.0, "#7f1d1d"]],
+        colorbar=dict(title=dict(text="Implied CAGR %", font=dict(size=10, color="#94a3b8")),
+                      tickfont=dict(size=9, color="#94a3b8"), thickness=12, len=0.8),
     ))
-    fig.update_layout(
-        **_CHART_LAYOUT, height=340,
-        xaxis=dict(title=dict(text="Operating Margin", font=dict(size=10)),
-                   gridcolor="rgba(0,0,0,0)"),
-        yaxis=dict(title=dict(text="WACC", font=dict(size=10)),
-                   gridcolor="rgba(0,0,0,0)"),
-    )
+    fig.update_layout(**_CHART_LAYOUT, height=340,
+                      xaxis=dict(title=dict(text="Operating Margin", font=dict(size=10)), type="category"),
+                      yaxis=dict(title=dict(text="WACC", font=dict(size=10)), type="category"))
     return fig
 
 
@@ -233,314 +201,347 @@ def _fetch(ticker):
     return fetch_data(ticker)
 
 
-# ── sidebar ───────────────────────────────────────────────────────────────────
+# ── sidebar: assumptions ──────────────────────────────────────────────────────
 
-def render_sidebar(r=None):
-    st.sidebar.markdown("## ⚙️ Model Parameters")
-    wacc_adj = st.sidebar.slider(
-        "WACC Adjustment (bps)", -200, 200, 0, 10,
-        help="Shift the computed WACC up or down.") / 10000
+def render_assumptions(raw):
+    sb = st.sidebar
+    sb.markdown("## ⚙️ Model Parameters")
+    wacc_adj = sb.slider("WACC Adjustment (bps)", -200, 200, 0, 10,
+                         help="Shift the computed WACC up or down.") / 10000
+    erp = sb.slider("Equity Risk Premium (%)", 3.0, 8.0, DEFAULT_ERP * 100, 0.25,
+                    help="Expected return of equities over the risk-free rate.") / 100
+    gn = sb.slider("Terminal Growth Rate (%)", 0.5, 3.0, 2.5, 0.1,
+                   help="Long-run growth after the forecast horizon. Keep at or below nominal GDP.") / 100
+    horizon = sb.selectbox("Forecast Horizon (years)", [5, 7, 10], index=1,
+                           help="Number of explicit FCFF projection years (the competitive advantage period).")
+    tv_label = sb.radio(
+        "Terminal Value Method",
+        ["Perpetuity (RONIC = WACC)", "Growing (RONIC from S2C)"],
+        help="Perpetuity: growth after the horizon adds no value, as in Rappaport and "
+             "Mauboussin's Expectations Investing. Growing: new capital keeps earning the "
+             "company's incremental ROIC, so terminal growth adds value when ROIC > WACC.")
+    mid_year = sb.checkbox("Mid-year discounting", value=True,
+                           help="Cash flows arrive through the year, not all at year end.")
 
-    gn = st.sidebar.slider(
-        "Terminal Growth Rate (%)", 0.5, 3.0, 2.5, 0.1,
-        help="Long-run GDP-bound growth after the forecast horizon.") / 100
+    margin_override = None
+    if raw is not None:
+        ttm_m = raw["op_margin"]
+        need = ttm_m <= 0
+        use = sb.checkbox("Override operating margin", value=need,
+                          help="Use a steady-state target margin instead of today's. "
+                               "Required when the current margin is negative.")
+        if need and not use:
+            sb.caption("⚠️ Current margin is negative; the model needs a target margin.")
+        if use:
+            default = float(np.clip(round(ttm_m * 100), 1, 60)) if ttm_m > 0 else 15.0
+            margin_override = sb.slider("Target Operating Margin (%)", 1.0, 60.0, default, 0.5) / 100
 
-    horizon = st.sidebar.selectbox(
-        "Forecast Horizon", [5, 7, 10], index=1,
-        help="Number of explicit FCFF projection years.")
+    return dict(wacc_adj=wacc_adj, erp=erp, gn=gn, horizon=horizon, mid_year=mid_year,
+                tv_method="perpetuity" if tv_label.startswith("Perpetuity") else "growing",
+                margin_override=margin_override)
 
-    st.sidebar.markdown("---")
-    st.sidebar.markdown("## 🎯 Fair Value Calculator")
-    g_user = st.sidebar.slider(
-        "Your Growth Assumption (%)", -5.0, 50.0, 10.0, 0.5,
-        help="Enter your own revenue CAGR thesis and see the implied fair value per share.") / 100
 
-    if r is not None:
-        fv = fair_value_at_growth(g_user, r, r["wacc"], gn=gn, horizon=horizon)
-        up = fv["upside"]
-        up_cls  = "fv-upside-pos" if (_v(up) and up >= 0) else "fv-upside-neg"
-        up_str  = pct(up) if _v(up) else "N/A"
-        st.sidebar.markdown(f"""
-        <div class='fv-box'>
-          <div style='color:#64748b;font-size:.68rem;font-weight:700;
-               letter-spacing:.1em;text-transform:uppercase;margin-bottom:.4rem'>
-            Implied Fair Value · {g_user*100:.1f}% Growth
-          </div>
-          <div class='fv-price'>{px(fv['price'])}</div>
-          <div class='fv-upside-{"pos" if (_v(up) and up>=0) else "neg"}'>
-            {up_str} vs current price
-          </div>
-          <div style='color:#374151;font-size:.7rem;margin-top:.4rem'>
-            Implied EV: {bn(fv['ev'])}
-          </div>
-        </div>""", unsafe_allow_html=True)
+def render_fair_value(r):
+    sb = st.sidebar
+    sb.markdown("---")
+    sb.markdown("## 🎯 Fair Value Calculator")
+    g_user = sb.slider("Your Growth Assumption (%)", -5.0, 50.0, 10.0, 0.5,
+                       help="Your own revenue CAGR thesis. At the market-implied rate "
+                            f"({pct(r['implied_g'])}), fair value equals today's price.") / 100
+    fv = fair_value_at_growth(g_user, r, r["assumptions"])
+    up = fv["upside"]
+    cls = "fv-upside-pos" if (_v(up) and up >= 0) else "fv-upside-neg"
+    sb.markdown(f"""
+    <div class='fv-box'>
+      <div style='color:#64748b;font-size:.68rem;font-weight:700;
+           letter-spacing:.1em;text-transform:uppercase;margin-bottom:.4rem'>
+        Implied Fair Value · {g_user*100:.1f}% Growth
+      </div>
+      <div class='fv-price'>{px(fv['price'])}</div>
+      <div class='{cls}'>{pct(up)} vs current price</div>
+      <div style='color:#374151;font-size:.7rem;margin-top:.4rem'>Implied EV: {bn(fv['ev'])}</div>
+    </div>""", unsafe_allow_html=True)
 
-        st.sidebar.markdown("---")
-        st.sidebar.markdown("## 🏗️ EV Bridge")
-        st.sidebar.markdown(f"""
-        <div style='font-size:.8rem;color:#94a3b8;line-height:2'>
-          Market Cap &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; <b style='color:#e2e8f0'>{bn(r['mkt_cap'])}</b><br>
-          + Total Debt &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; <b style='color:#f87171'>{bn(r['total_debt'])}</b><br>
-          − Cash &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; <b style='color:#34d399'>{bn(r['cash'])}</b><br>
-          <hr style='border-color:#1e1e2e;margin:.3rem 0'>
-          <b>Enterprise Value &nbsp;</b> <b style='color:#818cf8'>{bn(r['ev'])}</b>
-        </div>""", unsafe_allow_html=True)
-
-    return wacc_adj, gn, horizon, g_user
+    sb.markdown("---")
+    sb.markdown("## 🏗️ EV Bridge")
+    line = "<div style='display:flex;justify-content:space-between'><span>{}</span><b style='color:{}'>{}</b></div>"
+    rows = [("Market Cap", "#e2e8f0", bn(r["mkt_cap"])),
+            ("+ Debt (ex leases)", "#f87171", bn(r["debt"]))]
+    if r["minority"]:
+        rows.append(("+ Minority Interest", "#f87171", bn(r["minority"])))
+    if r["preferred"]:
+        rows.append(("+ Preferred", "#f87171", bn(r["preferred"])))
+    rows.append(("− Cash & ST Investments", "#34d399", bn(r["cash"])))
+    body = "".join(line.format(*x) for x in rows)
+    sb.markdown(f"""
+    <div style='font-size:.8rem;color:#94a3b8;line-height:2'>
+      {body}
+      <hr style='border-color:#1e1e2e;margin:.3rem 0'>
+      {line.format("<b>Enterprise Value</b>", "#818cf8", bn(r["ev"]))}
+      <div style='color:#374151;font-size:.68rem;line-height:1.4;margin-top:.3rem'>
+        Lease liabilities ({bn(r["leases"])}) are excluded because operating income is
+        already after lease expense.
+      </div>
+    </div>""", unsafe_allow_html=True)
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
 st.markdown('<div class="hero-title">Forward Forecast</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero-sub">Institutional-Grade Expectations Investing · Reverse DCF Engine</div>',
+st.markdown('<div class="hero-sub">Expectations Investing · Reverse DCF Engine</div>',
             unsafe_allow_html=True)
 
 c1, c2, _ = st.columns([2.2, 1, 4])
 with c1:
-    ticker_in = st.text_input("", placeholder="Ticker  (e.g. AAPL, NVDA, MSFT)",
-                               label_visibility="collapsed",
-                               key="ticker_input")
+    ticker_in = st.text_input("Ticker", placeholder="Ticker  (e.g. AAPL, NVDA, MSFT)",
+                              label_visibility="collapsed", key="ticker_input")
 with c2:
     st.markdown("<div style='margin-top:.12rem'></div>", unsafe_allow_html=True)
     go_btn = st.button("Analyze")
 
-# persist fetched raw data across sidebar reruns
 if "raw_data" not in st.session_state:
     st.session_state.raw_data = None
 
 if go_btn and ticker_in.strip():
-    with st.spinner(f"Fetching live data for **{ticker_in.upper()}** …"):
+    with st.spinner(f"Fetching live data for **{ticker_in.strip().upper()}** …"):
         try:
             st.session_state.raw_data = _fetch(ticker_in.strip().upper())
+        except UnsupportedCompanyError as e:
+            st.error(f"**Not a fit for this model.** {e}")
+            st.stop()
         except Exception as e:
             err = str(e)
-            if any(x in err.lower() for x in ["too many requests", "rate limit", "429"]):
-                st.error(
-                    "**Yahoo Finance is temporarily rate-limiting this server.** "
-                    "This is common on shared cloud IPs. "
-                    "Please wait **30–60 seconds** and click **Analyze** again — "
-                    "the second request will be served from cache and will succeed instantly."
-                )
+            if type(e).__name__ == "YFRateLimitError" or any(
+                    x in err.lower() for x in ["too many requests", "rate limit", "429"]):
+                st.error("**Yahoo Finance is temporarily rate-limiting this server.** "
+                         "This is common on shared cloud IPs. Wait 30 to 60 seconds and "
+                         "click **Analyze** again.")
             else:
                 st.error(f"**Data error:** {err}")
             st.stop()
 
 raw = st.session_state.raw_data
-
-# sidebar (always rendered; shows fair value only when data loaded)
-wacc_adj, gn, horizon, g_user = render_sidebar(raw)
+params = render_assumptions(raw)
 
 if raw is None:
     st.markdown("""
     <div style='margin:5rem auto;max-width:560px;text-align:center'>
       <div style='font-size:3rem;margin-bottom:1rem'>📈</div>
       <div style='color:#e2e8f0;font-size:1.1rem;font-weight:600;margin-bottom:.6rem'>
-        Enter any US-listed ticker to decode market expectations
+        Enter a ticker to decode market expectations
       </div>
       <div style='color:#374151;font-size:.85rem;line-height:1.8'>
-        Solves the <b style='color:#818cf8'>Reverse DCF</b> — the exact revenue CAGR the market
-        is pricing into today's stock price. Live data, 7-year FCFF model,
+        Solves the <b style='color:#818cf8'>Reverse DCF</b>: the revenue CAGR the market
+        is pricing into today's stock price. Live data, FCFF model,
         margin × WACC sensitivity heatmap, and fair-value calculator.
       </div>
     </div>""", unsafe_allow_html=True)
     st.stop()
 
-# recompute model with current sidebar params (fast — pure math, no network)
+CCY = "$" if raw["currency"] == "USD" else f"{raw['currency']} "
+
 try:
-    r = compute_model(raw, wacc_adj=wacc_adj, gn=gn, horizon=horizon)
+    r = compute_model(raw, **params)
 except Exception as e:
     st.error(f"**Model error:** {e}")
     st.stop()
 
-ig = r["implied_g"]
+ig, horizon, gn_eff = r["implied_g"], r["assumptions"].horizon, r["assumptions"].gn_eff
+render_fair_value(r)
 
 # ── company header ─────────────────────────────────────────────────────────
 st.markdown(f"""
 <div style='margin:.6rem 0 .4rem 0'>
-  <span style='color:#e2e8f0;font-size:1.25rem;font-weight:700'>{r['company']}</span>
+  <span style='color:#e2e8f0;font-size:1.25rem;font-weight:700'>{escape(r['company'])}</span>
   &nbsp;
-  <span class='tag'>{r['ticker']}</span>
-  <span class='tag'>{r['sector']}</span>
-  <span class='tag'>{r['industry']}</span>
+  <span class='tag'>{escape(r['ticker'])}</span>
+  <span class='tag'>{escape(r['sector'])}</span>
+  <span class='tag'>{escape(r['industry'])}</span>
 </div>""", unsafe_allow_html=True)
 
-# ── KPI row 1 ──────────────────────────────────────────────────────────────
+for w in r["warnings"]:
+    st.warning(w, icon="⚠️")
+
+# ── KPI rows ───────────────────────────────────────────────────────────────
 st.markdown("<div class='section-title'>Market Snapshot</div>", unsafe_allow_html=True)
 cols = st.columns(6)
-kpi(cols[0], "Stock Price",       px(r["price"]),          "Current")
-kpi(cols[1], "Market Cap",        bn(r["mkt_cap"]),         "")
-kpi(cols[2], "Enterprise Value",  bn(r["ev"]),              "Model target")
-kpi(cols[3], "TTM Revenue",       bn(r["ttm_rev"]),         "")
-kpi(cols[4], "TTM Op. Margin",    pct0(r["op_margin"]),     "EBIT / Revenue")
-kpi(cols[5], "WACC",              pct0(r["wacc"]),          f"Beta {r['beta']:.2f}")
+kpi(cols[0], "Stock Price", px(r["price"]), "Current")
+kpi(cols[1], "Market Cap", bn(r["mkt_cap"]), "All share classes")
+kpi(cols[2], "Enterprise Value", bn(r["ev"]), "Model target")
+kpi(cols[3], "Revenue", bn(r["base_rev"]), r["basis"])
+kpi(cols[4], "Operating Margin", pct0(r["op_margin"]),
+    "Override: " + pct0(r["margin"]) if params["margin_override"] is not None else "EBIT / Revenue")
+kpi(cols[5], "WACC", pct0(r["wacc"]), f"Beta {r['beta']:.2f}")
 
-# ── KPI row 2 ──────────────────────────────────────────────────────────────
-st.markdown("<div class='section-title'>Valuation & Quality Metrics</div>",
-            unsafe_allow_html=True)
+st.markdown("<div class='section-title'>Valuation & Quality Metrics</div>", unsafe_allow_html=True)
 cols2 = st.columns(6)
-kpi(cols2[0], "Trailing P/E",    fx(r.get("pe_trail")),    "")
-kpi(cols2[1], "Forward P/E",     fx(r.get("pe_fwd")),      "")
-kpi(cols2[2], "EV / EBITDA",     fx(r.get("ev_ebitda")),   "")
-kpi(cols2[3], "FCF Yield",       pct0(r.get("fcf_yield")), f"FCF {bn(r.get('fcf'))}")
-kpi(cols2[4], "Gross Margin",    pct0(r.get("gross_margin")), "")
-kpi(cols2[5], "Revenue Growth",  pct(r.get("rev_growth")), "YoY TTM")
+kpi(cols2[0], "Trailing P/E", fx(r["pe_trail"]))
+kpi(cols2[1], "Forward P/E", fx(r["pe_fwd"]))
+kpi(cols2[2], "EV / EBITDA", fx(r["ev_ebitda"]), "Yahoo basis")
+kpi(cols2[3], "FCF Yield", pct0(r["fcf_yield"]), f"FCF {bn(r['fcf'])}")
+kpi(cols2[4], "Incremental ROIC", pct0(r["incr_roic"]), f"S2C {r['s2c']:.2f}x × NOPAT margin")
+kpi(cols2[5], "Revenue Growth", pct(r["rev_growth_q"]), "Latest qtr, YoY")
 
-# ── analyst row ────────────────────────────────────────────────────────────
-if _v(r.get("analyst_tgt")):
-    at, al, ah = r.get("analyst_tgt"), r.get("analyst_lo"), r.get("analyst_hi")
-    upside_to_target = (at / r["price"] - 1) if (_v(at) and r["price"] > 0) else None
-    n_analysts = r.get("analyst_n", "")
+if _v(r["analyst_tgt"]):
+    at, al, ah = r["analyst_tgt"], r["analyst_lo"], r["analyst_hi"]
+    up_t = at / r["price"] - 1
+    n_an = r.get("analyst_n")
     st.markdown(f"""
     <div style='background:#0f1a0f;border:1px solid #14532d;border-radius:8px;
          padding:.6rem 1rem;margin:.2rem 0 0 0;font-size:.8rem;color:#94a3b8'>
       🔍 &nbsp;<b style='color:#e2e8f0'>Analyst Consensus</b>
       &nbsp;·&nbsp; Target: <b style='color:#34d399'>{px(at)}</b>
-      &nbsp;·&nbsp; Range: {px(al)} – {px(ah)}
-      &nbsp;·&nbsp; Upside to Target: <b style='color:{"#34d399" if (_v(upside_to_target) and upside_to_target>=0) else "#f87171"}'>{pct(upside_to_target)}</b>
-      &nbsp;·&nbsp; {f"{n_analysts} analysts" if n_analysts else ""}
+      &nbsp;·&nbsp; Range: {px(al)} to {px(ah)}
+      &nbsp;·&nbsp; Upside to Target: <b style='color:{"#34d399" if up_t >= 0 else "#f87171"}'>{pct(up_t)}</b>
+      {f"&nbsp;·&nbsp; {n_an} analysts" if n_an else ""}
     </div>""", unsafe_allow_html=True)
 
-# ── verdict box ────────────────────────────────────────────────────────────
-cagr_avg = np.nanmean([x for x in [r["cagr3"], r["cagr5"]] if _v(x)] or [np.nan])
-gap = (ig - cagr_avg) if (_v(ig) and _v(cagr_avg)) else None
+# ── verdict ────────────────────────────────────────────────────────────────
+long_lbl = f"{r['long_years']}-Yr Actual" if r["long_years"] >= 2 else "Multi-Yr Actual"
+hist_anchor = r["g_long"] if _v(r["g_long"]) else r["g1"]
+gap = (ig - hist_anchor) if (_v(ig) and _v(hist_anchor)) else None
 
-if _v(gap):
-    if gap > 0.08:
-        narrative = "High expectations embedded — market demands a significant acceleration vs history."
-    elif gap > 0.03:
-        narrative = "Market prices in moderate growth improvement over the historical trajectory."
-    elif gap < -0.08:
-        narrative = "Market is pricing in material deceleration vs history — potential value or distress signal."
-    elif gap < -0.03:
-        narrative = "Implied growth trails historical pace — cautious pricing relative to track record."
-    else:
-        narrative = "Implied growth is broadly in-line with the company's historical trajectory."
-else:
+if not _v(ig):
+    narrative = r["solve_note"]
+elif gap is None:
     narrative = "Insufficient historical data to benchmark against."
+elif gap > 0.08:
+    narrative = "High expectations embedded: the market demands a significant acceleration vs history."
+elif gap > 0.03:
+    narrative = "The market prices in moderate growth improvement over the historical trajectory."
+elif gap < -0.08:
+    narrative = "The market prices in material deceleration vs history: a potential value or distress signal."
+elif gap < -0.03:
+    narrative = "Implied growth trails the historical pace: cautious pricing relative to track record."
+else:
+    narrative = "Implied growth is broadly in line with the company's historical trajectory."
 
-tv_str = f"Terminal value = <b>{pct0(r.get('tv_pct'))}</b> of total EV model" if _v(r.get("tv_pct")) else ""
+tv_str = f"&nbsp;·&nbsp; Terminal value = <b>{pct0(r['tv_pct'])}</b> of modelled EV" if _v(r["tv_pct"]) else ""
 st.markdown(f"""
 <div class='verdict-box'>
   <div class='verdict-label'>Core Market Verdict · Implied Revenue CAGR ({horizon}-Year Horizon)</div>
-  <div class='verdict-val'>{pct(ig)}</div>
+  <div class='verdict-val'>{pct(ig) if _v(ig) else "No solution"}</div>
   <div class='verdict-desc'>
-    The market prices <b>{pct(ig)}</b> annualised revenue growth into <b>{r['company']}</b>
-    at a <b>{pct0(r['wacc'])}</b> WACC.
+    {f"The market prices <b>{pct(ig)}</b> annualised revenue growth into <b>{escape(r['company'])}</b> at a <b>{pct0(r['wacc'])}</b> WACC and <b>{pct0(r['margin'])}</b> operating margin." if _v(ig) else ""}
     &nbsp;·&nbsp; S2C: <b>{r['s2c']:.2f}x</b>
-    &nbsp;·&nbsp; Terminal g: <b>{pct0(gn)}</b>
+    &nbsp;·&nbsp; Terminal g: <b>{pct0(gn_eff)}</b>
     &nbsp;·&nbsp; Tax: <b>{pct0(r['tax_rate'])}</b>
-    {f"&nbsp;·&nbsp; {tv_str}" if tv_str else ""}
-    <br><br>
-    📌 {narrative}
+    {tv_str}
+    <br><br>📌 {escape(narrative)}
   </div>
 </div>""", unsafe_allow_html=True)
 
-# ── charts row 1 ────────────────────────────────────────────────────────────
+# ── charts ─────────────────────────────────────────────────────────────────
+m_lbls = [pct0(m) for m in r["sens_m_x"]]
+w_lbls = [pct0(w) for w in r["sens_w_x"]]
+
 st.markdown("<div class='section-title'>Sensitivity Analysis</div>", unsafe_allow_html=True)
 ch1, ch2 = st.columns([3, 2])
 with ch1:
-    st.markdown("<div style='color:#4b5563;font-size:.68rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;margin-bottom:.4rem'>MARGIN SENSITIVITY → REQUIRED REVENUE CAGR</div>",
-                unsafe_allow_html=True)
-    st.plotly_chart(chart_margin_sensitivity(r["sens_m_lbl"], r["sens_m_val"]),
-                    use_container_width=True)
+    chart_title("Operating margin → required revenue CAGR")
+    st.plotly_chart(chart_sensitivity(m_lbls, r["sens_m_val"]), width="stretch")
 with ch2:
-    st.markdown("<div style='color:#4b5563;font-size:.68rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;margin-bottom:.4rem'>IMPLIED vs HISTORICAL REVENUE CAGR</div>",
-                unsafe_allow_html=True)
-    st.plotly_chart(chart_cagr_compare(ig, r["cagr3"], r["cagr5"]),
-                    use_container_width=True)
+    chart_title("Implied vs historical revenue growth")
+    st.plotly_chart(chart_cagr_compare([(f"Implied ({horizon}yr)", ig),
+                                        ("Last FY", r["g1"]), (long_lbl, r["g_long"])]),
+                    width="stretch")
 
-# ── charts row 2 ────────────────────────────────────────────────────────────
 ch3, ch4 = st.columns(2)
 with ch3:
-    st.markdown("<div style='color:#4b5563;font-size:.68rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;margin-bottom:.4rem'>WACC SENSITIVITY → REQUIRED REVENUE CAGR</div>",
-                unsafe_allow_html=True)
-    st.plotly_chart(chart_wacc_sensitivity(r["sens_w_lbl"], r["sens_w_val"]),
-                    use_container_width=True)
+    chart_title("WACC → required revenue CAGR")
+    st.plotly_chart(chart_sensitivity(w_lbls, r["sens_w_val"]), width="stretch")
 with ch4:
-    st.markdown("<div style='color:#4b5563;font-size:.68rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;margin-bottom:.4rem'>YEAR-BY-YEAR FCFF PROJECTION (IMPLIED GROWTH)</div>",
-                unsafe_allow_html=True)
-    st.plotly_chart(chart_projections(r["projections"]), use_container_width=True)
+    chart_title("Year-by-year FCFF projection (implied growth)")
+    if r["projections"]:
+        st.plotly_chart(chart_projections(r["projections"]), width="stretch")
+    else:
+        st.info("No projection: the model found no growth rate that matches the market price.")
 
-# ── 2D heatmap ──────────────────────────────────────────────────────────────
-st.markdown("<div class='section-title'>2D Sensitivity Heatmap — Implied Revenue CAGR (%) by Margin × WACC</div>",
+st.markdown("<div class='section-title'>2D Sensitivity Heatmap: Implied Revenue CAGR (%) by Margin × WACC</div>",
             unsafe_allow_html=True)
-st.markdown("<div style='color:#374151;font-size:.75rem;margin-bottom:.5rem'>Green = low implied growth (conservative market expectations) · Red = high implied growth (demanding expectations)</div>",
+anchor_txt = (f"Colours are centred on historical growth ({pct(hist_anchor)}). "
+              "Green = the market asks for less growth than the company has delivered. "
+              "Red = it asks for more." if _v(hist_anchor)
+              else "Green = lower implied growth · Red = higher implied growth (relative to this table).")
+st.markdown(f"<div style='color:#374151;font-size:.75rem;margin-bottom:.5rem'>{anchor_txt}</div>",
             unsafe_allow_html=True)
-st.plotly_chart(chart_heatmap(r["m_lbl_2d"], r["w_lbl_2d"], r["matrix_2d"]),
-                use_container_width=True)
+st.plotly_chart(chart_heatmap([pct0(m) for m in r["heat_m"]], [pct0(w) for w in r["heat_w"]],
+                              r["heat"], hist_anchor), width="stretch")
 
-# ── detailed tables in tabs ─────────────────────────────────────────────────
+# ── detailed tables ────────────────────────────────────────────────────────
 st.markdown("<div class='section-title'>Detailed Output</div>", unsafe_allow_html=True)
 tab1, tab2, tab3 = st.tabs(["📊 Sensitivity Matrix", "📋 DCF Projections", "📈 Historical Reality Check"])
+req = f"Required {horizon}-Yr CAGR"
+scen = ["-2 steps", "-1 step", "Base", "+1 step", "+2 steps"]
 
 with tab1:
-    m_df = pd.DataFrame({
-        "Margin Scenario":      r["sens_m_lbl"],
-        "Absolute Margin":      [pct0(r["op_margin"] + d) for d in [-0.04,-0.02,0,0.02,0.04]],
-        "Required 7-Yr CAGR":  [pct(v) for v in r["sens_m_val"]],
-    })
-    w_df = pd.DataFrame({
-        "WACC Scenario":       r["sens_w_lbl"],
-        "Absolute WACC":       [pct0(r["base_wacc"] + d) for d in [-0.02,-0.01,0,0.01,0.02]],
-        "Required 7-Yr CAGR": [pct(v) for v in r["sens_w_val"]],
-    })
     tc1, tc2 = st.columns(2)
     with tc1:
-        st.caption("Margin sensitivity")
-        st.dataframe(m_df, use_container_width=True, hide_index=True)
+        st.caption("Margin sensitivity (±200bps steps)")
+        st.dataframe(pd.DataFrame({"Scenario": scen, "Operating Margin": m_lbls,
+                                   req: [pct(v) for v in r["sens_m_val"]]}),
+                     width="stretch", hide_index=True)
     with tc2:
-        st.caption("WACC sensitivity")
-        st.dataframe(w_df, use_container_width=True, hide_index=True)
+        st.caption("WACC sensitivity (±100bps steps)")
+        st.dataframe(pd.DataFrame({"Scenario": scen, "WACC": w_lbls,
+                                   req: [pct(v) for v in r["sens_w_val"]]}),
+                     width="stretch", hide_index=True)
 
 with tab2:
-    proj_rows = []
-    for row in r["projections"]:
-        proj_rows.append({
-            "Year":              row["Year"],
-            "Revenue":           bn(row["Revenue"])      if row["Revenue"]      is not None else "—",
-            "EBIT":              bn(row["EBIT"])         if row["EBIT"]         is not None else "—",
-            "NOPAT":             bn(row["NOPAT"])        if row["NOPAT"]        is not None else "—",
-            "Reinvestment":      bn(row["Reinvestment"]) if row["Reinvestment"] is not None else "—",
-            "FCFF":              bn(row["FCFF"])         if row["FCFF"]         is not None else "—",
-            "PV of FCFF":        bn(row["PV_FCFF"])      if row["PV_FCFF"]      is not None else "—",
-        })
-    proj_df = pd.DataFrame(proj_rows)
-    st.dataframe(proj_df, use_container_width=True, hide_index=True)
-    pv_sum, pv_tv = r["pv_fcff_sum"], r["pv_tv"]
-    st.markdown(f"""
-    <div style='font-size:.78rem;color:#64748b;margin-top:.4rem'>
-      PV of explicit FCFFs: <b style='color:#818cf8'>{bn(pv_sum)}</b>
-      &nbsp;·&nbsp; PV of Terminal Value: <b style='color:#c084fc'>{bn(pv_tv)}</b>
-      &nbsp;·&nbsp; Total Modelled EV: <b style='color:#e2e8f0'>{bn(r['total_ev_model'])}</b>
-      &nbsp;·&nbsp; Terminal Value Weight: <b>{pct0(r.get('tv_pct'))}</b>
-    </div>""", unsafe_allow_html=True)
+    if r["projections"]:
+        cols_ = ["Revenue", "EBIT", "NOPAT", "Reinvestment", "FCFF", "PV_FCFF"]
+        st.dataframe(pd.DataFrame([{"Year": row["Year"],
+                                    **{c.replace("_", " of "): bn(row[c]) if row[c] is not None else "-"
+                                       for c in cols_}} for row in r["projections"]]),
+                     width="stretch", hide_index=True)
+        st.markdown(f"""
+        <div style='font-size:.78rem;color:#64748b;margin-top:.4rem'>
+          PV of explicit FCFFs: <b style='color:#818cf8'>{bn(r['pv_fcff_sum'])}</b>
+          &nbsp;·&nbsp; PV of Terminal Value: <b style='color:#c084fc'>{bn(r['pv_tv'])}</b>
+          &nbsp;·&nbsp; Total Modelled EV: <b style='color:#e2e8f0'>{bn(r['total_ev_model'])}</b>
+          &nbsp;·&nbsp; Terminal Value Weight: <b>{pct0(r['tv_pct'])}</b>
+          <br>Terminal row: NOPAT is year {horizon + 1}; FCFF is the terminal value at year {horizon}.
+        </div>""", unsafe_allow_html=True)
+    else:
+        st.info(r["solve_note"])
 
 with tab3:
-    def delta_str(hist_v):
-        if not _v(hist_v) or not _v(ig): return "N/A"
-        return pct(hist_v - ig)
+    def signal(h):
+        if not (_v(h) and _v(ig)): return "N/A"
+        return "History above implied → deceleration priced in" if h > ig \
+            else "History below implied → acceleration priced in"
 
-    hist_df = pd.DataFrame({
-        "Metric":         ["Implied Revenue CAGR (Market)", f"3-Yr Historical CAGR", f"5-Yr Historical CAGR"],
-        "Value":          [pct(ig), pct(r["cagr3"]), pct(r["cagr5"])],
-        "Delta vs Implied": ["—", delta_str(r["cagr3"]), delta_str(r["cagr5"])],
-        "Signal":         ["—",
-                           "Below implied → deceleration priced in" if (_v(r["cagr3"]) and _v(ig) and r["cagr3"] < ig) else ("Above implied → acceleration priced in" if (_v(r["cagr3"]) and _v(ig)) else "N/A"),
-                           "Below implied → deceleration priced in" if (_v(r["cagr5"]) and _v(ig) and r["cagr5"] < ig) else ("Above implied → acceleration priced in" if (_v(r["cagr5"]) and _v(ig)) else "N/A")],
-    })
-    st.dataframe(hist_df, use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame({
+        "Metric": ["Implied Revenue CAGR (Market)", "Last FY Growth", f"{long_lbl} CAGR"],
+        "Value": [pct(ig), pct(r["g1"]), pct(r["g_long"])],
+        "Delta vs Implied": ["-"] + [pct(h - ig) if (_v(h) and _v(ig)) else "N/A"
+                                     for h in (r["g1"], r["g_long"])],
+        "Signal": ["-", signal(r["g1"]), signal(r["g_long"])],
+    }), width="stretch", hide_index=True)
 
-# ── model assumptions ───────────────────────────────────────────────────────
+# ── model assumptions ──────────────────────────────────────────────────────
+wp = r["wacc_parts"]
 st.markdown("<div class='section-title'>Model Assumptions</div>", unsafe_allow_html=True)
-ac = st.columns(5)
-for col, lbl, val in zip(ac, ["Horizon", "Terminal Growth", "Risk-Free Rate", "ERP", "Pre-tax Kd"],
-                              [f"{horizon} Years", pct0(gn), "4.0%", "5.0%", "5.0%"]):
-    col.markdown(f"""<div class='kpi-card'><div class='kpi-label'>{lbl}</div>
-    <div style='color:#c084fc;font-size:1rem;font-weight:700;margin-top:.1rem'>{val}</div>
-    </div>""", unsafe_allow_html=True)
+items = [
+    ("Horizon", f"{horizon} Years"),
+    ("Terminal Growth", pct0(gn_eff)),
+    ("Terminal Method", "RONIC = WACC" if params["tv_method"] == "perpetuity" else "RONIC from S2C"),
+    ("Risk-Free Rate", f"{pct0(wp['rf'], 2)} · {r['rf_src']}"),
+    ("ERP", pct0(wp["erp"], 2)),
+    ("Cost of Equity", pct0(wp["ke"])),
+    ("Pre-tax Kd", pct0(wp["kd_pre"])),
+    ("Equity Weight", pct0(wp["we"])),
+    ("Sales-to-Capital", f"{r['s2c']:.2f}x · {r['s2c_src']}"),
+    ("Discounting", "Mid-year" if params["mid_year"] else "Year-end"),
+]
+for chunk in (items[:5], items[5:]):
+    for col, (lbl, val) in zip(st.columns(5), chunk):
+        col.markdown(f"""<div class='kpi-card'><div class='kpi-label'>{lbl}</div>
+        <div style='color:#c084fc;font-size:.95rem;font-weight:700;margin-top:.1rem'>{val}</div>
+        </div>""", unsafe_allow_html=True)
 
-st.markdown("""
+st.markdown(f"""
 <div style='color:#1f2937;font-size:.7rem;text-align:center;margin-top:1.5rem'>
   For informational purposes only. Not investment advice.
-  Data via Yahoo Finance / yfinance. 7-year FCFF Reverse DCF, Brent-q optimisation.
+  Data via Yahoo Finance / yfinance. {horizon}-year FCFF reverse DCF solved with Brent's method.
 </div>""", unsafe_allow_html=True)
