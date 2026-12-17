@@ -346,3 +346,35 @@ def test_screen_rows_carry_quality_and_base_rate(monkeypatch):
     assert row["source"] == "edgar" and row["q_grade"] == "CAUTION" and row["q_flags"] == "DILUTION"
     assert row["piotroski"] == 6.0 and np.isfinite(row["base_rate"])
     assert list(row.keys()) == sc.COLUMNS
+
+
+# ── routing financials and chained registrants ────────────────────────────────
+
+def test_banks_are_routed_to_the_financials_lens_but_payment_networks_are_not(monkeypatch):
+    assert edgar.is_financial(19617)               # JPMorgan, Diversified Banks
+    assert not edgar.is_financial(1403161)         # Visa, Transaction & Payment Processing Services
+    assert not edgar.is_financial(320193)          # Apple
+    assert not edgar.is_financial(999999999)       # unknown identifier
+    with pytest.raises(e.FinancialCompanyError):
+        edgar.fetch_us("JPM", 19617)
+    row = sc.screen_one("JPM", lambda t: edgar.fetch_us(t, 19617),
+                        fetch_fin=lambda t: (_ for _ in ()).throw(RuntimeError("blocked")))
+    assert row["lens"] == "pb_roe"                 # routed to the bank lens, whatever the fetch then does
+
+
+def test_a_new_holding_company_inherits_the_old_registrants_history(monkeypatch):
+    new = edgar.Facts(pd.DataFrame({"item": ["rev"], "prio": [0], "tag": ["Revenues"], "start": [pd.Timestamp("2025-01-01")],
+                                    "end": [pd.Timestamp("2025-12-31")], "val": [10.0], "filed": [pd.Timestamp("2026-02-01")],
+                                    "form": ["10-K"]}), cik=2115436, name="New Co")
+    old = edgar.Facts(new.df.assign(start=pd.Timestamp("2024-01-01"), end=pd.Timestamp("2024-12-31"), val=8.0,
+                                    filed=pd.Timestamp("2025-02-01")), cik=34088, name="Old Co")
+    monkeypatch.setattr(edgar, "_fetch_one", lambda cik, r, c: {2115436: new, 34088: old}[cik])
+    f = edgar.fetch_facts(2115436)
+    assert list(f.view("2026-06-01").annual("rev")) == [8.0, 10.0] and f.name == "New Co"
+
+
+def test_make_fetch_lets_a_bank_reach_the_router_instead_of_retrying_on_yahoo(monkeypatch):
+    uni = pd.DataFrame({"ticker": ["JPM"], "name": "", "group": "", "cik": ["19617"]})
+    monkeypatch.setattr(e, "fetch_data", lambda t: pytest.fail("Yahoo must not be tried for a bank"))
+    with pytest.raises(e.FinancialCompanyError):
+        sc.make_fetch(uni, "auto", log=lambda *_: None)("JPM")

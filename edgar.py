@@ -26,6 +26,7 @@ Conventions
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -172,8 +173,19 @@ def compact(js: dict) -> pd.DataFrame:
     return df
 
 
+PREDECESSOR = {2115436: 34088}      # Exxon Mobil's new holding company continues the old registrant's history
+
+
 def fetch_facts(cik: int, refresh_days: float = 3.0, cache: Path | None = None) -> "Facts":
     """Company facts for one CIK, from the local cache when fresh, else from the SEC."""
+    old = PREDECESSOR.get(int(cik))
+    if old:
+        new, prev = _fetch_one(int(cik), refresh_days, cache), _fetch_one(old, refresh_days, cache)
+        return Facts(pd.concat([prev.df, new.df], ignore_index=True), cik=int(cik), name=new.name or prev.name)
+    return _fetch_one(int(cik), refresh_days, cache)
+
+
+def _fetch_one(cik: int, refresh_days: float, cache: Path | None) -> "Facts":
     cache = cache or CACHE
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"{int(cik)}.csv.gz"
@@ -524,6 +536,7 @@ def build_data(facts: Facts, asof, price: float, *, ticker: str = "", company: s
     gross, cogs = aligned("gross"), aligned("cogs")
     gm = gross / rev if np.isfinite(gross) else ((rev - cogs) / rev if np.isfinite(cogs) else np.nan)
     ni, cfo, capex, da = aligned("ni"), aligned("cfo"), aligned("capex"), aligned("da")
+    buyback = aligned("buyback")
     fcf = cfo - abs(capex) if (np.isfinite(cfo) and np.isfinite(capex)) else np.nan
     ebitda = ebit + abs(da) if np.isfinite(da) else np.nan
 
@@ -544,6 +557,7 @@ def build_data(facts: Facts, asof, price: float, *, ticker: str = "", company: s
         pe_fwd=np.nan, pe_trail=mkt_cap / ni if (np.isfinite(ni) and ni > 0) else np.nan,
         ev_ebitda=ev / ebitda if (np.isfinite(ebitda) and ebitda > 0) else np.nan,
         fcf=fcf, fcf_yield=fcf / mkt_cap if np.isfinite(fcf) else np.nan,
+        buyback_yield=abs(buyback) / mkt_cap if np.isfinite(buyback) else np.nan,
         rev_growth_q=np.nan, analyst_tgt=np.nan, analyst_lo=np.nan, analyst_hi=np.nan, analyst_n=None,
         g1=g1, g_long=g_long, long_years=long_years, g_est=np.nan,
         warnings=warn, source="edgar", asof=str(asof.date()),
@@ -569,6 +583,25 @@ def gics_meta(cik: int) -> tuple[str, str]:
     return GICS_TO_YAHOO.get(row["GICS Sector"], "N/A"), str(row["GICS Sub-Industry"])
 
 
+FINANCIAL_SUB = (r"bank|insurance|reinsurance|mortgage|capital markets|investment banking|brokerage|asset management|"
+                 r"custody|thrifts|consumer finance|diversified financial|multi-sector holdings")
+
+
+def is_financial(cik: int) -> bool:
+    """Banks, insurers, brokers and asset managers: debt is raw material, so the FCFF model does not apply.
+    Payment networks and exchanges are in GICS Financials but are ordinary operating companies."""
+    g = _gics()
+    if int(cik) not in g.index:
+        return False
+    row = g.loc[int(cik)]
+    return row["GICS Sector"] == "Financials" and bool(re.search(FINANCIAL_SUB, str(row["GICS Sub-Industry"]).lower()))
+
+
+def _gics_sector(cik: int) -> str:
+    g = _gics()
+    return str(g.loc[int(cik), "GICS Sector"]) if int(cik) in g.index else ""
+
+
 def fetch_us(ticker: str, cik: int, *, facts: "Facts | None" = None) -> dict:
     """Live `data` dict for a US company from EDGAR fundamentals plus Yahoo's price endpoint.
 
@@ -576,6 +609,8 @@ def fetch_us(ticker: str, cik: int, *, facts: "Facts | None" = None) -> dict:
     Analyst growth and forward P/E are not available this way, so `g_est` is NaN.
     """
     import pricedata
+    if is_financial(cik):
+        raise engine.FinancialCompanyError(f"{ticker} is a bank, insurer or broker: use the P/B vs ROE lens.")
     facts = facts or fetch_facts(cik)
     px = pricedata.live_inputs(ticker)
     v = facts.view(px["asof"])
@@ -586,6 +621,7 @@ def fetch_us(ticker: str, cik: int, *, facts: "Facts | None" = None) -> dict:
     d = build_data(facts, px["asof"], px["price"], ticker=ticker, sector=sector, industry=industry,
                    beta=px["beta"], usd_rf=rf, split_factor=sf)
     d["rev_usd"] = d["base_rev"]
+    d["gics_sector"] = _gics_sector(cik)
     if rf_src:
         d["rf_src"] = rf_src
     import quality

@@ -15,6 +15,7 @@ import engine as e
 import financials as fin
 import quality
 import screener as sc
+import signals
 
 st.set_page_config(page_title="Screener | Forward Forecast", page_icon="📈", layout="wide")
 
@@ -44,7 +45,7 @@ st.caption("Forward Forecast · reverse DCF run over a universe. Ranks names by 
            "today's price asks of the company.")
 
 if not SCREEN_CSV.exists():
-    st.info("No screen has been run yet. Run `python screener.py` (or the nightly workflow) "
+    st.info("No screen has been run yet. Run `python screener.py` (or the weekly workflow) "
             "to create `data/screen.csv`, then reload this page.")
     st.stop()
 
@@ -54,8 +55,9 @@ as_of = pd.to_datetime(df["as_of"], errors="coerce").max()
 
 st.warning("**The rank is a heuristic, not a validated signal.** It orders names by how far "
            "implied growth sits below a plausible anchor and by how little of the price depends "
-           "on growth. It has not been backtested. Use it to choose what to research next, "
-           "not what to buy. Not investment advice.", icon="⚠️")
+           "on growth. A walk-forward test on the S&P 500 from 2013 to 2026 (`docs/BACKTEST.md`) found "
+           "no evidence that it predicts returns. Use it to see what a price assumes and to choose what "
+           "to research next, not what to buy. Not investment advice.", icon="⚠️")
 
 c = st.columns(5)
 c[0].metric("Names in universe", len(df))
@@ -193,9 +195,22 @@ with right:
         else:
             st.caption(line)
 
+conf = [t for t in str(row["confirm_text"]).split(signals.SEP) if t and t != "nan"]
+if conf:
+    st.markdown("**Confirmation signals** (context for your research, not part of the rank)")
+    for t in conf:
+        st.caption("- " + t)
+if pd.notna(row.get("buyback_yield")) and not conf:
+    st.caption(f"Buybacks in the last twelve months: {row['buyback_yield']:.1%} of market value.")
+
 if st.button("Open the full deep dive", key="open_deep_dive"):
     st.session_state["pending_ticker"] = pick
     st.switch_page("app.py")
+
+macro = signals.macro_context()
+if macro:
+    with st.expander("Market context (not per company)"):
+        st.markdown("\n".join(f"- {m}" for m in macro))
 
 with st.expander("How to read this table"):
     st.markdown("""
@@ -207,6 +222,7 @@ with st.expander("How to read this table"):
 - **Margin needed**: the operating margin that reproduces the price at the anchor growth rate. Far above the margin used means the price is a bet on margin expansion.
 - **Base rate**: the share of S&P 500 companies of similar revenue size that sustained at least the implied growth for 10 years. Survivors only, so read it as a ceiling.
 - **Quality**: Piotroski, Altman, Beneish and accrual checks from SEC filings. OK, CAUTION (one flag) or RED (two flags or distress). Not part of the score.
+- **Confirmation signals**: dilution and buybacks (SEC filings), analyst revisions and insider buying (Yahoo), US sector job postings (Indeed Hiring Lab), and any series you add under `data/alt/`. They are context for your own research. The backtest found no evidence that the rank predicts returns, and only dilution has any test behind it, so none of them feed the score.
 - **Score**: average percentile of (smaller gap) and (smaller growth dependence) within this universe. Relative, not absolute.
 - **Banks and insurers**: ranked on the ROE their price needs (g + P/B x (Ke - g)) against the median ROE they have delivered. Negative gap means the price asks for less than the track record.
 - **Grades**: A no flags, B soft flags, ROUTE the growth-solving model does not fit (no solution, loss-making, returns below cost of capital, terminal value over 100%).
