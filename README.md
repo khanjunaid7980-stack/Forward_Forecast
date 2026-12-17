@@ -11,6 +11,39 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
+## Screener
+
+The deep-dive page analyses one ticker live. The **Screener** page (sidebar) shows a
+ranked table for a whole universe. It reads `data/screen.csv`, which a batch job writes,
+so it never calls Yahoo and cannot be rate limited.
+
+```bash
+python screener.py                                   # data/universe/starter.csv -> data/screen.csv
+python screener.py --tickers AAPL,KO,NKE --out /tmp/x    # a quick custom run
+```
+
+| Piece | What it does |
+|---|---|
+| `data/universe/starter.csv` | Tickers to screen (US, India, UAE, UK starter set). Edit freely; only a `ticker` column is required. |
+| `screener.py` | Runs the model per ticker, grades the fit, scores and ranks, writes `data/screen.csv` and a dated copy in `data/history/`. |
+| `pages/1_Screener.py` | Filters, ranked table, per-name explanation, and a button that opens the deep dive. |
+| `.github/workflows/nightly.yml` | Runs the batch on weekdays and commits the output. Start it by hand from the Actions tab the first time. |
+
+How the rank works: for every A and B name, `score` is the average percentile of
+(1) a small gap between implied growth and the plausible anchor and (2) a small share of
+EV that depends on growth. A names rank above B names. ROUTE names, failures and names
+without a growth history are listed but not ranked. **The score is a heuristic and has
+not been backtested.** The dated snapshots in `data/history/` exist so it can be tested
+later; until then, use the table to decide what to research, not what to buy.
+
+Behaviour you should know about:
+- A failed fetch keeps the previous values and marks the row `stale`, with its old date.
+- After 8 refused requests in a row the run stops early (Yahoo often blocks shared cloud
+  IPs, and a blocked request surfaces as "No data found"). If the nightly job keeps
+  failing, run `python screener.py` on your own computer and commit `data/`.
+- GitHub pauses scheduled workflows on a public repository after 60 days without
+  repository activity. Re-enable it from the Actions tab if that happens.
+
 ## Test
 
 ```bash
@@ -18,7 +51,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-Tests run offline on synthetic data and a fake yfinance.
+Tests run offline on synthetic data, a fake yfinance, and the Streamlit pages headless.
 
 ## How the model works
 
