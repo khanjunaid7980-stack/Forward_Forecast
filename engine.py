@@ -21,6 +21,8 @@ import pandas as pd
 import yfinance as yf
 from scipy.optimize import brentq
 
+import priors
+
 DEFAULT_S2C = 1.5
 DEFAULT_RF = 0.0425
 DEFAULT_ERP = 0.05
@@ -44,6 +46,10 @@ EBIT = ("Operating Income", "Total Operating Income As Reported")
 
 class UnsupportedCompanyError(ValueError):
     """Raised when the reverse DCF framework does not fit the company."""
+
+
+class FinancialCompanyError(UnsupportedCompanyError):
+    """A bank, insurer or broker: use the justified price-to-book lens in financials.py instead."""
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -272,7 +278,7 @@ def _fetch_data_inner(ticker: str) -> dict:
     sector = info.get("sector") or "N/A"
     industry = info.get("industry") or "N/A"
     if industry.startswith(UNSUPPORTED_INDUSTRIES):
-        raise UnsupportedCompanyError(
+        raise FinancialCompanyError(
             f"{company} is in {industry}. A free-cash-flow-to-firm DCF is not meaningful for "
             "banks, insurers and brokers, because debt is their raw material rather than "
             "financing. Use a P/B vs ROE or dividend discount framework instead.")
@@ -350,7 +356,11 @@ def _fetch_data_inner(ticker: str) -> dict:
     ev = mkt_cap + net_claims
 
     # ── cost of capital inputs ───────────────────────────────────────────
-    rf, rf_src = _risk_free()
+    usd_rf, usd_rf_src = _risk_free()
+    country = info.get("country") or ""
+    rates = priors.rate_inputs(price_ccy, country, usd_rf)
+    rf, rf_src = rates["rf"], rates["rf_src"] or usd_rf_src
+    ind = priors.industry_prior(industry, sector)
     beta = _safe(info.get("beta"), 1.0)
     interest = abs(_last(_row(inc_a, "Interest Expense", "Interest Expense Non Operating")))
     kd_pre = float(np.clip(interest * fx / debt, 0.02, 0.12)) if (np.isfinite(interest) and debt > 0) else np.nan
@@ -375,6 +385,10 @@ def _fetch_data_inner(ticker: str) -> dict:
         gross_margin=_safe(info.get("grossMargins")),
         # model inputs
         beta=beta, rf=rf, rf_src=rf_src, kd_pre=kd_pre, s2c=s2c, s2c_src=s2c_src,
+        # priors (Damodaran) and country
+        country=country, erp_prior=rates["erp"], erp_src=rates["erp_src"], prior_flags=rates["flags"],
+        prior_industry=ind.get("industry", ""), beta_unlev_prior=ind.get("beta_unlevered", np.nan),
+        s2c_prior=ind.get("s2c", np.nan), margin_prior=ind.get("op_margin", np.nan),
         # market metrics
         pe_fwd=_safe(info.get("forwardPE")), pe_trail=_safe(info.get("trailingPE")),
         ev_ebitda=_safe(info.get("enterpriseToEbitda")),
@@ -393,14 +407,29 @@ def _fetch_data_inner(ticker: str) -> dict:
 # ── WACC ─────────────────────────────────────────────────────────────────────
 
 def compute_wacc(data: dict, erp: float = DEFAULT_ERP) -> tuple[float, dict]:
+    """CAPM cost of equity and after-tax cost of debt, weighted at market values.
+
+    Beta: with an industry prior, the average of the Blume-adjusted raw beta (0.67 raw + 0.33)
+    and the industry unlevered beta re-levered at the company's own debt / equity. Without a
+    prior, the raw beta floored at 0.5.
+    """
     rf = data["rf"]
-    beta = max(data["beta"], 0.5)
+    raw = data["beta"]
+    prior = data.get("beta_unlev_prior", np.nan)
+    if prior is not None and np.isfinite(prior) and data["mkt_cap"] > 0:
+        de = max(data["debt"], 0.0) / data["mkt_cap"]
+        relevered = prior * (1 + (1 - data["tax_rate"]) * de)
+        beta = max(0.5 * (0.67 * raw + 0.33) + 0.5 * relevered, 0.5)
+        beta_method = f"blend of adjusted raw beta and industry beta ({data.get('prior_industry', '')})"
+    else:
+        beta = max(raw, 0.5)
+        beta_method = "raw beta, floored at 0.5"
     ke = rf + beta * erp
     kd_pre = data["kd_pre"] if np.isfinite(data.get("kd_pre", np.nan)) else rf + KD_SPREAD
     kd = kd_pre * (1 - data["tax_rate"])
     e, d = data["mkt_cap"], max(data["debt"] + data["preferred"], 0.0)
     wacc = float(np.clip((ke * e + kd * d) / (e + d), 0.05, 0.20))
-    return wacc, dict(rf=rf, erp=erp, beta=beta, ke=ke, kd_pre=kd_pre, we=e / (e + d))
+    return wacc, dict(rf=rf, erp=erp, beta=beta, beta_method=beta_method, ke=ke, kd_pre=kd_pre, we=e / (e + d))
 
 
 # ── DCF core ─────────────────────────────────────────────────────────────────
@@ -561,6 +590,9 @@ FIT_NOTES = {
     "BETA_FLOORED": "Raw beta is below 0.5 and was floored, which may understate the cost of equity.",
     "WACC_CLAMPED": "WACC hit its floor or cap.",
     "TTM_FALLBACK": "Quarterly data incomplete; the last fiscal year is used instead of TTM.",
+    "S2C_PRIOR": "Sales-to-capital was unusable, so the industry average (Damodaran) is used.",
+    "RF_FALLBACK": "No local risk-free rate for this currency; the US yield is used with the country premium.",
+    "COUNTRY_UNKNOWN": "Country not found in the risk premium table; the US equity premium is used.",
 }
 HARD_FLAGS = ("NO_SOLUTION", "LOSS_MAKING", "ROIC_BELOW_WACC", "TV_OVER_100")
 ROUTE_HINTS = {
@@ -596,12 +628,15 @@ def model_fit(r: dict) -> dict:
     mn = r.get("margin_norm", np.nan)
     if not r.get("margin_overridden") and np.isfinite(mn) and abs(r["op_margin"] - mn) > 0.03:
         soft.append("MARGIN_UNSTABLE")
-    if r.get("beta", 1.0) < 0.5:
+    if r.get("beta", 1.0) < 0.5 and str(r.get("wacc_parts", {}).get("beta_method", "raw")).startswith("raw"):
         soft.append("BETA_FLOORED")
     if r["base_wacc"] <= 0.05 + 1e-9 or r["base_wacc"] >= 0.20 - 1e-9:
         soft.append("WACC_CLAMPED")
     if str(r.get("basis", "")).startswith("FY"):
         soft.append("TTM_FALLBACK")
+    if str(r.get("s2c_src", "")).startswith("industry prior"):
+        soft.append("S2C_PRIOR")
+    soft += [f for f in r.get("prior_flags", []) if f in FIT_NOTES and f not in soft]
     flags = hard + soft
     grade = "ROUTE" if hard else ("B" if soft else "A")
     return dict(grade=grade, hard=hard, soft=soft, flags=flags,
@@ -652,16 +687,54 @@ def fair_value_at_growth(g: float, data: dict, a: Assumptions) -> dict:
 
 # ── main entry ────────────────────────────────────────────────────────────────
 
-def compute_model(data: dict, wacc_adj=0.0, erp=DEFAULT_ERP, gn=0.025, horizon=7,
+def _apply_leases(data: dict, mode: str) -> dict:
+    """Put lease liabilities into (or keep them out of) debt and EV.
+
+    US GAAP operating income is after the full lease cost, so leases stay out of EV. IFRS 16
+    operating income is before lease interest, so leases belong in EV. "auto" picks by the
+    company's country (no country means US GAAP, the safe default).
+    """
+    if mode == "auto":
+        mode = "exclude" if data.get("country") in (None, "", "United States") else "include"
+    leases = data.get("leases", 0.0)
+    if mode == "include" and np.isfinite(leases) and leases > 0 and not data.get("lease_basis"):
+        return {**data, "debt": data["debt"] + leases, "net_claims": data["net_claims"] + leases,
+                "ev": data["ev"] + leases, "lease_basis": "included"}
+    return {**data, "lease_basis": data.get("lease_basis") or ("included" if mode == "include" else "excluded")}
+
+
+def _use_s2c_prior(data: dict) -> dict:
+    """Swap an unusable measured sales-to-capital (default or on a clip limit) for the industry prior."""
+    prior = data.get("s2c_prior", np.nan)
+    src, s2c = str(data.get("s2c_src", "")), data["s2c"]
+    if prior is None or not np.isfinite(prior):
+        return data
+    at_bound = src.startswith("historical") and min(abs(s2c - S2C_MIN), abs(s2c - S2C_MAX)) < 1e-9
+    if src.startswith("default") or at_bound:
+        return {**data, "s2c": float(np.clip(prior, S2C_MIN, S2C_MAX)), "s2c_src": "industry prior (Damodaran)"}
+    return data
+
+
+def compute_model(data: dict, wacc_adj=0.0, erp=None, gn=0.025, horizon=7,
                   margin_override=None, tv_method="perpetuity", mid_year=True,
-                  s2c_override=None, margin_basis="ttm") -> dict:
+                  s2c_override=None, margin_basis="ttm", leases="auto") -> dict:
     """Run the reverse DCF and the supporting diagnostics.
 
+    erp: equity risk premium; None uses the Damodaran premium for the company's country when
+    the data carries one, else DEFAULT_ERP.
     margin_basis: "ttm" (today's margin) or "normalised" (median of annual margins).
-    margin_override beats margin_basis. s2c_override replaces the measured sales-to-capital.
+    margin_override beats margin_basis. s2c_override replaces the measured sales-to-capital;
+    without it an unusable measured value is replaced by the industry prior when one exists.
+    leases: "auto" (include for non-US filers), "include" or "exclude".
     """
+    data = _apply_leases(data, leases)
     if s2c_override is not None:
         data = {**data, "s2c": float(s2c_override), "s2c_src": "user override"}
+    else:
+        data = _use_s2c_prior(data)
+    if erp is None:
+        prior_erp = data.get("erp_prior", np.nan)
+        erp = float(prior_erp) if prior_erp is not None and np.isfinite(prior_erp) else DEFAULT_ERP
     base_wacc, wacc_parts = compute_wacc(data, erp)
     wacc = float(np.clip(base_wacc + wacc_adj, WACC_FLOOR, WACC_CAP))
     norm = data.get("margin_norm", np.nan)

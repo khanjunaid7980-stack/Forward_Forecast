@@ -208,8 +208,11 @@ def render_assumptions(raw):
     sb.markdown("## ⚙️ Model Parameters")
     wacc_adj = sb.slider("WACC Adjustment (bps)", -200, 200, 0, 10,
                          help="Shift the computed WACC up or down.") / 10000
-    erp = sb.slider("Equity Risk Premium (%)", 3.0, 8.0, DEFAULT_ERP * 100, 0.25,
-                    help="Expected return of equities over the risk-free rate.") / 100
+    erp_default = float(np.clip(raw["erp_prior"], 3.0 / 100, 12.0 / 100)) if (
+        raw is not None and _v(raw.get("erp_prior"))) else DEFAULT_ERP
+    erp = sb.slider("Equity Risk Premium (%)", 3.0, 12.0, round(erp_default * 100, 2), 0.25,
+                    help="Expected return of equities over the risk-free rate. Default: Damodaran's "
+                         f"implied premium for the company's country ({raw.get('erp_src') if raw else 'US'}).") / 100
     gn = sb.slider("Terminal Growth Rate (%)", 0.5, 3.0, 2.5, 0.1,
                    help="Long-run growth after the forecast horizon. Keep at or below nominal GDP.") / 100
     horizon = sb.selectbox("Forecast Horizon (years)", [5, 7, 10], index=1,
@@ -236,6 +239,11 @@ def render_assumptions(raw):
             default = float(np.clip(round(ttm_m * 100), 1, 60)) if ttm_m > 0 else 15.0
             margin_override = sb.slider("Target Operating Margin (%)", 1.0, 60.0, default, 0.5) / 100
 
+    lease_lbl = sb.selectbox(
+        "Lease liabilities in EV", ["Auto", "Include", "Exclude"],
+        help="US GAAP operating income is after the full lease cost, so leases stay out of EV. "
+             "Under IFRS 16 (UK, India, UAE, most of the world) operating income is before lease "
+             "interest, so leases belong in EV. Auto chooses by the company's country.")
     margin_basis, s2c_override = "ttm", None
     if raw is not None:
         norm = raw.get("margin_norm", np.nan)
@@ -257,7 +265,7 @@ def render_assumptions(raw):
     return dict(wacc_adj=wacc_adj, erp=erp, gn=gn, horizon=horizon, mid_year=mid_year,
                 tv_method="perpetuity" if tv_label.startswith("Perpetuity") else "growing",
                 margin_override=margin_override, margin_basis=margin_basis,
-                s2c_override=s2c_override)
+                s2c_override=s2c_override, leases=lease_lbl.lower())
 
 
 def render_fair_value(r):
@@ -284,8 +292,9 @@ def render_fair_value(r):
     sb.markdown("---")
     sb.markdown("## 🏗️ EV Bridge")
     line = "<div style='display:flex;justify-content:space-between'><span>{}</span><b style='color:{}'>{}</b></div>"
+    inc_leases = r.get("lease_basis") == "included"
     rows = [("Market Cap", "#e2e8f0", bn(r["mkt_cap"])),
-            ("+ Debt (ex leases)", "#f87171", bn(r["debt"]))]
+            ("+ Debt (incl. leases)" if inc_leases else "+ Debt (ex leases)", "#f87171", bn(r["debt"]))]
     if r["minority"]:
         rows.append(("+ Minority Interest", "#f87171", bn(r["minority"])))
     if r["preferred"]:
@@ -298,8 +307,9 @@ def render_fair_value(r):
       <hr style='border-color:#1e1e2e;margin:.3rem 0'>
       {line.format("<b>Enterprise Value</b>", "#818cf8", bn(r["ev"]))}
       <div style='color:#374151;font-size:.68rem;line-height:1.4;margin-top:.3rem'>
-        Lease liabilities ({bn(r["leases"])}) are excluded because operating income is
-        already after lease expense.
+        {"Lease liabilities (" + bn(r["leases"]) + ") are included because operating income is before lease interest (IFRS 16)."
+         if inc_leases else
+         "Lease liabilities (" + bn(r["leases"]) + ") are excluded because operating income is already after lease expense."}
       </div>
     </div>""", unsafe_allow_html=True)
 
@@ -581,8 +591,8 @@ items = [
     ("Terminal Growth", pct0(gn_eff)),
     ("Terminal Method", "RONIC = WACC" if params["tv_method"] == "perpetuity" else "RONIC from S2C"),
     ("Risk-Free Rate", f"{pct0(wp['rf'], 2)} · {r['rf_src']}"),
-    ("ERP", pct0(wp["erp"], 2)),
-    ("Cost of Equity", pct0(wp["ke"])),
+    ("ERP", f"{pct0(wp['erp'], 2)} · {r.get('erp_src') or 'user'}"),
+    ("Cost of Equity", f"{pct0(wp['ke'])} · beta {wp['beta']:.2f}"),
     ("Pre-tax Kd", pct0(wp["kd_pre"])),
     ("Equity Weight", pct0(wp["we"])),
     ("Sales-to-Capital", f"{r['s2c']:.2f}x · {r['s2c_src']}"),

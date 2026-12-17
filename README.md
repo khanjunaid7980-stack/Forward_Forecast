@@ -44,6 +44,30 @@ Behaviour you should know about:
 - GitHub pauses scheduled workflows on a public repository after 60 days without
   repository activity. Re-enable it from the Actions tab if that happens.
 
+## Priors, local rates and leases (Tier 2)
+
+`priors.py` holds free reference data, committed as CSVs in `data/priors/` so the app and
+batch job need no extra network access. Refresh them yearly (Damodaran updates in January)
+with `python priors.py --refresh`.
+
+| Input | Source | Used for |
+|---|---|---|
+| Industry unlevered beta | Damodaran `betas.xls` | Beta = average of the Blume-adjusted raw beta and the industry beta re-levered at the company's own debt to equity |
+| Industry sales / invested capital | Damodaran `capex.xls` | Replaces the measured sales-to-capital when it is defaulted or on its clip limit (flag `S2C_PRIOR`) |
+| Implied ERP and country premiums | Damodaran `ERPbymonth.xlsx`, `ctryprem.xlsx` | Equity risk premium by company country; US 4.46% (Jan 2026 update) |
+| Local 10y yields | FRED (OECD), 14 currencies | Risk-free rate for INR, GBP, EUR and others: local yield less the country's default spread |
+
+Pegged currencies (AED, SAR, HKD and others) use the US yield with the country premium.
+A currency with no fresh local yield falls back to the US yield and is flagged `RF_FALLBACK`.
+
+**Leases.** US GAAP operating income is after the full lease cost, so leases stay out of EV.
+IFRS 16 operating income is before lease interest, so leases belong in EV. The sidebar
+switch defaults to Auto: include for any company whose country is not the United States.
+
+**Banks and insurers** are no longer refused. `financials.py` reads them through the
+justified price to book identity, `P/B = (ROE - g) / (Ke - g)`, and reports the ROE the
+price needs against the median ROE delivered. They are ranked separately in the screener.
+
 ## Test
 
 ```bash
@@ -89,7 +113,7 @@ override sales-to-capital, which are the two inputs the answer is most sensitive
 - When incremental ROIC is below WACC, growth destroys value and the implied
   growth rate reads backwards. The app warns when this happens.
 - Data comes from Yahoo Finance and inherits its gaps and errors.
-- Leases are excluded from debt (a US GAAP convention). For IFRS filers (UK, India,
-  UAE, most of the world) this understates EV. A switch is planned.
-- The risk-free rate is the US 10Y yield for every currency. Non-USD names are
-  discounted with a USD rate until currency-matched rates are added.
+- The Damodaran priors are a January 2026 snapshot and US centred. Industry mapping from
+  Yahoo's industry names is rule based; an unmapped name falls back to its sector.
+- Lease treatment is chosen by country, not by the filer's accounting standard. A
+  Canadian company reporting under US GAAP is treated as IFRS unless you switch it.
