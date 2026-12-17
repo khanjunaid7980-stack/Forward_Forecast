@@ -111,7 +111,7 @@ def _financial_row(ticker: str, fetch_fin, as_of: str) -> dict:
 
 
 def screen_one(ticker: str, fetch, *, horizon: int = HORIZON, margin_basis: str = "ttm",
-               as_of: str = "", fetch_fin=None) -> dict:
+               as_of: str = "", fetch_fin=None, light: bool = False) -> dict:
     """Fetch and model one ticker. Never raises; failures come back as a status row."""
     try:
         d = fetch(ticker)
@@ -122,9 +122,9 @@ def screen_one(ticker: str, fetch, *, horizon: int = HORIZON, margin_basis: str 
     except Exception as ex:                                        # network, data, rate limit
         return _nan_row(ticker, "error", f"{type(ex).__name__}: {str(ex)[:200]}", as_of)
     try:
-        r = e.compute_model(d, horizon=horizon, margin_basis=margin_basis)
+        r = e.compute_model(d, horizon=horizon, margin_basis=margin_basis, light=light)
         norm = d.get("margin_norm", np.nan)
-        rn = (e.compute_model(d, horizon=horizon, margin_basis="normalised")
+        rn = (e.compute_model(d, horizon=horizon, margin_basis="normalised", light=light)
               if np.isfinite(norm) and margin_basis != "normalised" else None)
     except Exception as ex:
         return _nan_row(ticker, "error", f"model: {type(ex).__name__}: {str(ex)[:200]}", as_of)
