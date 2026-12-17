@@ -10,8 +10,10 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+import baserates
 import engine as e
 import financials as fin
+import quality
 import screener as sc
 
 st.set_page_config(page_title="Screener | Forward Forecast", page_icon="📈", layout="wide")
@@ -104,10 +106,11 @@ if LENS == "fcff":
         "Implied growth": view["implied_g"] * 100, "Plausible anchor": view["g_anchor"] * 100,
         "Gap": view["gap"] * 100, "No-growth value / EV": view["epv_ev"] * 100,
         "Needs growth": view["growth_dependence"] * 100, "Margin needed": view["implied_margin"] * 100,
-        "Margin used": view["margin_used"] * 100, "Score": view["score"],
+        "Margin used": view["margin_used"] * 100, "Base rate": view["base_rate"] * 100,
+        "Quality": view["q_grade"].fillna("N/A"), "Score": view["score"],
     })
     cfg = {c: pct_col(c) for c in ("Implied growth", "Plausible anchor", "Gap", "No-growth value / EV",
-                                   "Needs growth", "Margin needed", "Margin used")}
+                                   "Needs growth", "Margin needed", "Margin used", "Base rate")}
 else:
     show = pd.DataFrame({
         "Rank": view["rank"], "Ticker": view["ticker"], "Company": view["company"], "Grade": view["fit_grade"],
@@ -176,6 +179,19 @@ with right:
         if pd.notna(row["implied_g_norm"]):
             st.caption(f"With the multi-year median margin ({pct(row['margin_norm'])}) the implied "
                        f"growth would be {pct(row['implied_g_norm'])}.")
+        if pd.notna(row["base_rate"]):
+            st.caption(f"Base rate: {baserates.label(row['base_rate'])} of S&P 500 companies of similar size "
+                       "sustained at least this growth for 10 years (an upper bound: only survivors are in the sample).")
+    q_flags = [f for f in str(row["q_flags"]).split(sc.FLAG_SEP) if f and f != "nan"]
+    if isinstance(row["q_grade"], str) and row["q_grade"] != "N/A":
+        line = (f"**Quality {row['q_grade']}.** Piotroski {row['piotroski']:.0f}/9"
+                + (f", Altman Z'' {row['altman_z']:.1f}" if pd.notna(row["altman_z"]) else "")
+                + (f", Beneish M {row['beneish_m']:.2f}" if pd.notna(row["beneish_m"]) else "")
+                + (f", accruals {row['accruals']:.1%} of assets" if pd.notna(row["accruals"]) else "") + ".")
+        if q_flags:
+            st.warning(line + "  \n" + "  \n".join(f"- {quality.FLAG_TEXT.get(f, f)}" for f in q_flags))
+        else:
+            st.caption(line)
 
 if st.button("Open the full deep dive", key="open_deep_dive"):
     st.session_state["pending_ticker"] = pick
@@ -189,6 +205,8 @@ with st.expander("How to read this table"):
 - **No-growth value / EV**: earnings power value (NOPAT ÷ WACC) over market EV. Above 100% means the price is below what the business is worth if it never grew.
 - **Needs growth**: one minus the line above. The share of today's price that depends on growth.
 - **Margin needed**: the operating margin that reproduces the price at the anchor growth rate. Far above the margin used means the price is a bet on margin expansion.
+- **Base rate**: the share of S&P 500 companies of similar revenue size that sustained at least the implied growth for 10 years. Survivors only, so read it as a ceiling.
+- **Quality**: Piotroski, Altman, Beneish and accrual checks from SEC filings. OK, CAUTION (one flag) or RED (two flags or distress). Not part of the score.
 - **Score**: average percentile of (smaller gap) and (smaller growth dependence) within this universe. Relative, not absolute.
 - **Banks and insurers**: ranked on the ROE their price needs (g + P/B x (Ke - g)) against the median ROE they have delivered. Negative gap means the price asks for less than the track record.
 - **Grades**: A no flags, B soft flags, ROUTE the growth-solving model does not fit (no solution, loss-making, returns below cost of capital, terminal value over 100%).

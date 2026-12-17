@@ -68,6 +68,23 @@ switch defaults to Auto: include for any company whose country is not the United
 justified price to book identity, `P/B = (ROE - g) / (Ke - g)`, and reports the ROE the
 price needs against the median ROE delivered. They are ranked separately in the screener.
 
+## SEC filings, quality gates and base rates (Tier 3)
+
+- `edgar.py` rebuilds what an investor could see on any past date from SEC company facts
+  (free, no key). Each number carries its filing date, so `build_data(facts, asof, price)`
+  returns the same `data` dict the Yahoo path does, with nothing from the future in it.
+  TTM is fiscal year plus year to date minus prior year to date. Banks and filers that never
+  tag operating income are handled (pretax plus interest is the stand-in, flagged).
+  `python edgar.py` downloads the S&P 500 into `data/edgar/` (git-ignored, about 20 MB).
+- The screener now uses EDGAR for US names that have an SEC identifier (all S&P 500 names are
+  matched automatically) and Yahoo for the rest. `--source yahoo` restores the old path.
+  Yahoo's price endpoint is still needed for price and beta, but not its `info` endpoint,
+  which is the one that has been blocking cloud IPs.
+- `quality.py`: Piotroski F, Altman Z'', Beneish M, Sloan accruals, share dilution and
+  interest cover, as flags beside the valuation, not inside the score.
+- `baserates.py`: of S&P 500 companies of similar size, what share sustained the growth the
+  price needs for 10 years. A ceiling, because only survivors are in the sample.
+
 ## Test
 
 ```bash

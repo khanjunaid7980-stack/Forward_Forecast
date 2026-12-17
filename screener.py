@@ -27,8 +27,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import edgar
 import engine as e
 import financials as fin
+import quality as qual
 
 HORIZON = 10
 FLAG_SEP = ";"
@@ -46,6 +48,8 @@ COLUMNS = [
     "tv_pct", "incr_roic", "wacc", "s2c", "s2c_src",
     "price", "mkt_cap", "ev", "basis", "revenue",
     "implied_roe", "roe_median", "roe_gap", "pb", "fair_pb",
+    "source", "base_rate", "q_grade", "q_flags", "piotroski", "altman_z", "beneish_m", "accruals",
+    "dilution_3y", "interest_cover",
 ]
 
 
@@ -69,10 +73,17 @@ def load_universe(path) -> pd.DataFrame:
         raise ValueError(f"{path} needs a 'ticker' column.")
     df["ticker"] = df["ticker"].str.strip().str.upper()
     df = df[df["ticker"] != ""].drop_duplicates("ticker").reset_index(drop=True)
-    for col in ("name", "group"):
+    for col in ("name", "group", "cik"):
         if col not in df.columns:
             df[col] = ""
-    return df[["ticker", "name", "group"]]
+    # US names that are in the S&P 500 get their SEC identifier automatically.
+    sp = edgar._gics()
+    if len(sp):
+        by_symbol = {str(sym).replace(".", "-").upper(): str(int(cik)) for sym, cik in
+                     pd.read_csv(Path(edgar.__file__).parent / "data" / "universe" / "sp500.csv")[["Symbol", "CIK"]].values}
+        fill = df["cik"].eq("") & df["ticker"].map(market_of).eq("US")
+        df.loc[fill, "cik"] = df.loc[fill, "ticker"].map(by_symbol).fillna("")
+    return df[["ticker", "name", "group", "cik"]]
 
 
 # ── one ticker ────────────────────────────────────────────────────────────────
@@ -131,8 +142,47 @@ def screen_one(ticker: str, fetch, *, horizon: int = HORIZON, margin_basis: str 
         margin_norm=norm, implied_g_norm=(rn["implied_g"] if rn else np.nan),
         tv_pct=r["tv_pct"], incr_roic=r["incr_roic"], wacc=r["wacc"], s2c=r["s2c"], s2c_src=r["s2c_src"],
         price=r["price"], mkt_cap=r["mkt_cap"], ev=r["ev"], basis=r["basis"], revenue=r["base_rev"],
+        source=d.get("source", "yahoo"), base_rate=r.get("base_rate", np.nan),
     )
+    q = d.get("quality")
+    if q:
+        row.update(q_grade=q["q_grade"], q_flags=FLAG_SEP.join(q["q_flags"]), piotroski=q["piotroski"],
+                   altman_z=q["altman_z"], beneish_m=q["beneish_m"], accruals=q["accruals"],
+                   dilution_3y=q["dilution_3y"], interest_cover=q["interest_cover"])
     return row
+
+
+# ── data sources ──────────────────────────────────────────────────────────────
+
+def make_fetch(universe: pd.DataFrame, source: str = "auto", log=print):
+    """Pick the data path per ticker.
+
+    auto   US names with an SEC identifier use EDGAR fundamentals plus Yahoo's price endpoint
+           (same code path as the backtest, works while Yahoo's `info` is blocked). Everything
+           else, and any EDGAR failure, uses Yahoo.
+    yahoo  Yahoo only. Quality scores are still added for names with an SEC identifier.
+    edgar  EDGAR only, for names that have an identifier.
+    """
+    ciks = {t: int(c) for t, c in zip(universe["ticker"], universe.get("cik", [""] * len(universe))) if str(c).strip()}
+
+    def fetch(ticker: str) -> dict:
+        cik = ciks.get(ticker)
+        if cik and source in ("auto", "edgar"):
+            try:
+                return edgar.fetch_us(ticker, cik)
+            except Exception as ex:                      # noqa: BLE001
+                if source == "edgar":
+                    raise
+                log(f"  {ticker}: EDGAR path failed ({type(ex).__name__}: {str(ex)[:80]}); trying Yahoo")
+        d = e.fetch_data(ticker)
+        if cik:
+            try:
+                d["quality"] = qual.quality(edgar.fetch_facts(cik).view())
+            except Exception:                            # noqa: BLE001 - quality is optional
+                pass
+        return d
+
+    return fetch
 
 
 # ── a whole run ───────────────────────────────────────────────────────────────
@@ -239,6 +289,9 @@ def read_screen(path) -> pd.DataFrame:
     for c in ("fit_flags", "route_hint", "error"):
         df[c] = df[c].fillna("")
     df["lens"] = df["lens"].replace("nan", np.nan).fillna("fcff")
+    for c in COLUMNS:                          # snapshots written by an older version lack newer columns
+        if c not in df.columns:
+            df[c] = np.nan
     return df
 
 
@@ -253,11 +306,13 @@ def main(argv=None) -> int:
     ap.add_argument("--margin-basis", default="ttm", choices=("ttm", "normalised"))
     ap.add_argument("--sleep", type=float, default=1.5, help="Seconds between tickers.")
     ap.add_argument("--limit", type=int, help="Only the first N tickers (for a quick test).")
+    ap.add_argument("--source", default="auto", choices=("auto", "yahoo", "edgar"),
+                    help="auto: EDGAR for US names that have a CIK, Yahoo for the rest.")
     args = ap.parse_args(argv)
 
     if args.tickers:
         uni = pd.DataFrame({"ticker": [t.strip().upper() for t in args.tickers.split(",") if t.strip()]})
-        uni["name"], uni["group"] = "", ""
+        uni["name"], uni["group"], uni["cik"] = "", "", ""
     else:
         uni = load_universe(args.universe)
     if args.limit:
@@ -266,8 +321,13 @@ def main(argv=None) -> int:
     out = Path(args.out)
     previous = read_screen(out / "screen.csv") if (out / "screen.csv").exists() else None
     as_of = datetime.now(timezone.utc).date().isoformat()
-    df = run_screen(uni, horizon=args.horizon, margin_basis=args.margin_basis, sleep=args.sleep,
-                    previous=previous, as_of=as_of)
+    if args.tickers:                       # ad-hoc tickers: look up SEC identifiers like a file would
+        fill = uni["ticker"].map(market_of).eq("US")
+        sp = pd.read_csv(Path(edgar.__file__).parent / "data" / "universe" / "sp500.csv")
+        by_symbol = {str(a).replace(".", "-").upper(): str(int(b)) for a, b in sp[["Symbol", "CIK"]].values}
+        uni.loc[fill, "cik"] = uni.loc[fill, "ticker"].map(by_symbol).fillna("")
+    df = run_screen(uni, fetch=make_fetch(uni, args.source), horizon=args.horizon,
+                    margin_basis=args.margin_basis, sleep=args.sleep, previous=previous, as_of=as_of)
     latest, dated = write_outputs(df, out, as_of)
 
     counts = df["status"].value_counts().to_dict()

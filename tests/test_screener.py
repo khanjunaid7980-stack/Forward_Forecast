@@ -45,7 +45,7 @@ def test_load_universe_cleans_and_dedupes(tmp_path):
     p = tmp_path / "u.csv"
     p.write_text("Ticker,Name\n aapl ,Apple\nMSFT,Microsoft\nAAPL,dup\n,blank\n")
     u = sc.load_universe(p)
-    assert list(u["ticker"]) == ["AAPL", "MSFT"] and list(u.columns) == ["ticker", "name", "group"]
+    assert list(u["ticker"]) == ["AAPL", "MSFT"] and list(u.columns) == ["ticker", "name", "group", "cik"]
 
 
 def test_load_universe_requires_ticker_column(tmp_path):
