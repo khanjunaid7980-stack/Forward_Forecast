@@ -236,9 +236,28 @@ def render_assumptions(raw):
             default = float(np.clip(round(ttm_m * 100), 1, 60)) if ttm_m > 0 else 15.0
             margin_override = sb.slider("Target Operating Margin (%)", 1.0, 60.0, default, 0.5) / 100
 
+    margin_basis, s2c_override = "ttm", None
+    if raw is not None:
+        norm = raw.get("margin_norm", np.nan)
+        if _v(norm) and margin_override is None:
+            basis_lbl = sb.radio(
+                "Margin basis",
+                ["Today (TTM)", f"Normalised ({raw.get('margin_norm_years', 0)}-yr median: {norm*100:.1f}%)"],
+                help="Today's margin can sit far from its usual level (cyclical peak, investment "
+                     "phase, one-offs). The implied growth rate depends heavily on this choice.")
+            margin_basis = "normalised" if basis_lbl.startswith("Normalised") else "ttm"
+        use_s2c = sb.checkbox(
+            "Override sales-to-capital", value=False,
+            help=f"Measured: {raw['s2c']:.2f}x ({raw['s2c_src']}). Revenue added per unit of net "
+                 "reinvestment. Noisy for firms with lumpy capex or acquisitions.")
+        if use_s2c:
+            s2c_override = sb.slider("Sales-to-capital (x)", 0.3, 6.0,
+                                     float(np.clip(raw["s2c"], 0.3, 6.0)), 0.1)
+
     return dict(wacc_adj=wacc_adj, erp=erp, gn=gn, horizon=horizon, mid_year=mid_year,
                 tv_method="perpetuity" if tv_label.startswith("Perpetuity") else "growing",
-                margin_override=margin_override)
+                margin_override=margin_override, margin_basis=margin_basis,
+                s2c_override=s2c_override)
 
 
 def render_fair_value(r):
@@ -302,10 +321,16 @@ with c2:
 if "raw_data" not in st.session_state:
     st.session_state.raw_data = None
 
+to_fetch = None
 if go_btn and ticker_in.strip():
-    with st.spinner(f"Fetching live data for **{ticker_in.strip().upper()}** …"):
+    to_fetch = ticker_in.strip().upper()
+elif st.session_state.get("pending_ticker"):          # set by the Screener page
+    to_fetch = st.session_state.pop("pending_ticker").strip().upper()
+
+if to_fetch:
+    with st.spinner(f"Fetching live data for **{to_fetch}** …"):
         try:
-            st.session_state.raw_data = _fetch(ticker_in.strip().upper())
+            st.session_state.raw_data = _fetch(to_fetch)
         except UnsupportedCompanyError as e:
             st.error(f"**Not a fit for this model.** {e}")
             st.stop()
@@ -370,7 +395,8 @@ kpi(cols[1], "Market Cap", bn(r["mkt_cap"]), "All share classes")
 kpi(cols[2], "Enterprise Value", bn(r["ev"]), "Model target")
 kpi(cols[3], "Revenue", bn(r["base_rev"]), r["basis"])
 kpi(cols[4], "Operating Margin", pct0(r["op_margin"]),
-    "Override: " + pct0(r["margin"]) if params["margin_override"] is not None else "EBIT / Revenue")
+    f"Model uses {pct0(r['margin'])} ({r['margin_src']})" if r["margin_src"] not in ("TTM", "last FY")
+    else "EBIT / Revenue")
 kpi(cols[5], "WACC", pct0(r["wacc"]), f"Beta {r['beta']:.2f}")
 
 st.markdown("<div class='section-title'>Valuation & Quality Metrics</div>", unsafe_allow_html=True)
@@ -381,6 +407,30 @@ kpi(cols2[2], "EV / EBITDA", fx(r["ev_ebitda"]), "Yahoo basis")
 kpi(cols2[3], "FCF Yield", pct0(r["fcf_yield"]), f"FCF {bn(r['fcf'])}")
 kpi(cols2[4], "Incremental ROIC", pct0(r["incr_roic"]), f"S2C {r['s2c']:.2f}x × NOPAT margin")
 kpi(cols2[5], "Revenue Growth", pct(r["rev_growth_q"]), "Latest qtr, YoY")
+
+st.markdown("<div class='section-title'>Expectations Check</div>", unsafe_allow_html=True)
+cols3 = st.columns(4)
+kpi(cols3[0], "No-Growth Value / EV", pct0(r["epv_ev"], 0),
+    f"EPV = NOPAT ÷ WACC = {bn(r['epv'])}")
+kpi(cols3[1], "Price Needs Growth For", pct0(r["growth_dependence"], 0),
+    "Share of EV above no-growth value" if (_v(r["growth_dependence"]) and r["growth_dependence"] >= 0)
+    else "Negative: price is below no-growth value")
+kpi(cols3[2], "Plausible Growth Anchor", pct0(r["g_anchor"]),
+    "Mean of long history and consensus, 0 to 20%")
+kpi(cols3[3], "Margin Needed at Anchor", pct0(r["implied_margin"]),
+    f"vs {pct0(r['margin'])} used in the model")
+
+fit = r["fit"]
+if fit["grade"] == "A":
+    st.success("**Model fit: A.** No warning flags. The implied growth rate is a fair reading "
+               "of this price under the assumptions shown.")
+elif fit["grade"] == "B":
+    st.info("**Model fit: B (usable, read with care).**  \n" +
+            "  \n".join(f"- {n}" for n in fit["notes"].values()))
+else:
+    st.error("**Model fit: ROUTE (do not rely on the implied growth rate).**  \n" +
+             "  \n".join(f"- {n}" for n in fit["notes"].values()) +
+             (f"  \n**Suggested lens:** {fit['hint']}" if fit["hint"] else ""))
 
 if _v(r["analyst_tgt"]):
     at, al, ah = r["analyst_tgt"], r["analyst_lo"], r["analyst_hi"]
@@ -416,7 +466,11 @@ elif gap < -0.03:
 else:
     narrative = "Implied growth is broadly in line with the company's historical trajectory."
 
-tv_str = f"&nbsp;·&nbsp; Terminal value = <b>{pct0(r['tv_pct'])}</b> of modelled EV" if _v(r["tv_pct"]) else ""
+if fit["grade"] == "ROUTE" and _v(ig):
+    narrative = ("Model fit is ROUTE: read this number as a diagnostic, not as what the market "
+                 "expects. " + fit["hint"])
+
+tv_str = f"&nbsp;·&nbsp; Terminal value =<b>{pct0(r['tv_pct'])}</b> of modelled EV" if _v(r["tv_pct"]) else ""
 st.markdown(f"""
 <div class='verdict-box'>
   <div class='verdict-label'>Core Market Verdict · Implied Revenue CAGR ({horizon}-Year Horizon)</div>
