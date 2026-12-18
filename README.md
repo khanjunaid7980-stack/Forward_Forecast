@@ -85,6 +85,19 @@ price needs against the median ROE delivered. They are ranked separately in the 
 - `baserates.py`: of S&P 500 companies of similar size, what share sustained the growth the
   price needs for 10 years. A ceiling, because only survivors are in the sample.
 
+## Does the rank predict returns? (Tier 5)
+
+Short answer: no evidence that it does. `backtest.py` re-ran the shipped screener at 55
+quarter-ends (2013 to 2026) on what had been filed by each date, for the non-financial S&P 500,
+and compared the rank with the next 3, 6 and 12 months. Mean rank IC was 0.000, -0.008 and
+-0.012; a random ranking matched it 92% of the time. Full tables, caveats and the plain-English
+reading are in `docs/BACKTEST.md`. Treat the screener as an expectations diagnostic and a
+research-prioritisation funnel, not a return forecast.
+
+    python backtest.py download   # prices (Yahoo) and filings (SEC), about 2 minutes
+    python backtest.py run        # builds data/backtest/panel.csv.gz, about 3 minutes
+    python backtest.py report     # writes docs/BACKTEST.md
+
 ## Test
 
 ```bash
