@@ -423,3 +423,41 @@ def test_us_bank_inputs_from_filings_feed_the_pb_roe_lens(tmp_path, monkeypatch)
     assert len(d["roe_years"]) >= 4 and d["roe_years"][-1] == pytest.approx(0.14)
     r = fin.compute_financial(d)
     assert r["grade"] in ("A", "B", "ROUTE") and np.isfinite(r["ke"])
+
+
+def test_cash_includes_short_term_investments_under_the_current_asc_326_tag():
+    """Nike-style balance sheet: the securities line moved to a newer tag after 2022."""
+    tags = {
+        "CashAndCashEquivalentsAtCarryingValue": ("USD", [rec(None, "2026-08-31", 6.9e9, "2026-10-02", "10-Q")]),
+        "ShortTermInvestments": ("USD", [rec(None, "2011-05-31", 2.58e9, "2011-07-15")]),
+        "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent":
+            ("USD", [rec(None, "2026-08-31", 1.465e9, "2026-10-02", "10-Q")]),
+    }
+    f = edgar.Facts(edgar.compact(js_of(tags, "Nikeish")), cik=3, name="Nikeish")
+    v = f.view("2026-11-01")
+    b = edgar.balance_items(v, pd.Timestamp("2026-08-31"))
+    assert b["cash"] == pytest.approx(6.9e9 + 1.465e9)           # the 2011 tag must not shadow the newer one
+
+
+def _recast_company(prior_ytd_now: float) -> edgar.Facts:
+    """FY2025 10-K filed Feb 2026; Q3 2026 10-Q restates 9M 2025 (a spin-off moved to discontinued operations)."""
+    tag = "RevenueFromContractWithCustomerExcludingAssessedTax"
+    recs = [
+        rec("2024-01-01", "2024-12-31", 100.0, "2025-02-20"),
+        rec("2025-01-01", "2025-09-30", 76.0, "2025-10-23", "10-Q"),            # 9M 2025 as first filed
+        rec("2025-01-01", "2025-12-31", 100.0, "2026-02-20"),                  # FY2025
+        rec("2026-01-01", "2026-09-30", 78.0, "2026-10-22", "10-Q"),           # 9M 2026
+        rec("2025-01-01", "2025-09-30", prior_ytd_now, "2026-10-22", "10-Q"),  # 9M 2025 comparative, maybe recast
+    ]
+    return edgar.Facts(edgar.compact(js_of({tag: ("USD", recs)})), cik=4, name="Spin Co")
+
+
+def test_a_restated_comparative_blocks_a_mixed_basis_ttm():
+    plain = _recast_company(76.0).view("2026-12-01").ttm("rev")
+    assert plain[2] == "TTM" and plain[0] == pytest.approx(100 + 78 - 76)      # nothing restated: normal TTM
+    small = _recast_company(76.5).view("2026-12-01").ttm("rev")
+    assert small[2] == "TTM"                                                  # a 0.7% tweak is not a recast
+    recast = _recast_company(40.0).view("2026-12-01").ttm("rev")
+    assert recast[2] == "RECAST" and np.isnan(recast[0])
+    with pytest.raises(ValueError, match="restated"):
+        edgar.build_data(_recast_company(40.0), "2026-12-01", 100.0, mkt_cap=1e9)

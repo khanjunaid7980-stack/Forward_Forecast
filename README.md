@@ -113,8 +113,8 @@ updates the job postings and market context (the weekly workflow does both).
 
 Short answer: no evidence that it does. `backtest.py` re-ran the shipped screener at 55
 quarter-ends (2013 to 2026) on what had been filed by each date, for the non-financial S&P 500,
-and compared the rank with the next 3, 6 and 12 months. Mean rank IC was 0.000, -0.008 and
--0.012; a random ranking matched it 92% of the time. Full tables, caveats and the plain-English
+and compared the rank with the next 3, 6 and 12 months. Mean rank IC was 0.001, -0.005 and
+-0.005; a random ranking matched it 70% of the time. Full tables, caveats and the plain-English
 reading are in `docs/BACKTEST.md`. Treat the screener as an expectations diagnostic and a
 research-prioritisation funnel, not a return forecast.
 

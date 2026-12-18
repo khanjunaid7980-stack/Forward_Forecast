@@ -43,6 +43,7 @@ FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 UA = "research-script/1.0"
 CACHE = Path(__file__).parent / "data" / "edgar"
 STALE_DAYS = 480            # a fiscal year older than this at `asof` means the company stopped filing
+RECAST_TOL = 0.08           # prior-year comparative restated by more than this: FY and YTD are on different bases
 
 # item -> candidate us-gaap tags, most preferred first
 FLOW = {
@@ -86,7 +87,8 @@ INSTANT = {
     "cash_sti": ["CashCashEquivalentsAndShortTermInvestments"],
     "cash_only": ["CashAndCashEquivalentsAtCarryingValue",
                   "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
-    "sti": ["ShortTermInvestments", "MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+    "sti": ["ShortTermInvestments", "MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+            "AvailableForSaleSecuritiesCurrent", "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent"],
     "ltd_total": ["LongTermDebt"],
     "ltd_nc": ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"],
     "debt_cur": ["DebtCurrent"],
@@ -343,11 +345,39 @@ class View:
             prior = np.flatnonzero((np.abs(p["start"] - (p["start"][c] - 365 * DAY)) <= 14 * DAY)
                                    & (np.abs(p["end"] - (p["end"][c] - 365 * DAY)) <= 14 * DAY))
             if len(prior):
+                if self._recast(item, p, k, prior[-1]):
+                    return np.nan, None, "RECAST"
                 return float(fy_val + p["val"][c] - p["val"][prior[-1]]), pd.Timestamp(p["end"][c]), "TTM"
         # No year-to-date row at all: the fiscal year is the TTM while no 10-Q is due yet.
         # Otherwise a 10-Q exists but the prior-year comparison is missing: a genuine fallback.
         late = (self.asof - fy_ts).days > 130 or len(ytd) > 0
         return float(fy_val), fy_ts, ("FY" if late else "TTM")
+
+    def _recast(self, item: str, p: dict, k: int, j: int) -> bool:
+        """True when the prior-year year-to-date figure was restated after the annual report that the
+        TTM starts from. Then FY + YTD - prior YTD adds two bases (a spin-off or a segment moved to
+        discontinued operations): Honeywell's 2026 filings are the live example. Same tag, as filed
+        with the annual report versus as filed now."""
+        a = self.facts._rec.get(item)
+        if a is None:
+            return False
+        n = int(np.searchsorted(a["filed"], self._ns, side="right"))
+        filed = np.asarray(a["filed"][:n])
+        st, en = np.asarray(a["start"][:n], dtype="int64"), np.asarray(a["end"][:n], dtype="int64")
+        tag, val = np.asarray(a["tag"][:n], dtype=object), np.asarray(a["val"][:n], dtype=float)
+        fy = (st == p["start"][k]) & (en == p["end"][k])
+        if not fy.any():
+            return False
+        fy_filed = filed[fy].min()
+        same = (st == p["start"][j]) & (en == p["end"][j])
+        later = same & (filed > fy_filed)
+        if not later.any():
+            return False
+        then = np.flatnonzero(same & (filed <= fy_filed) & np.isin(tag, list(set(tag[later]))))
+        if not len(then):
+            return False
+        before, now = float(val[then[-1]]), float(p["val"][j])
+        return before != 0 and abs(now / before - 1.0) > RECAST_TOL
 
     # instants ---------------------------------------------------------------
     def instant(self, item: str, end=None, tol_days: int = 10) -> float:
@@ -464,7 +494,10 @@ def build_data(facts: Facts, asof, price: float, *, ticker: str = "", company: s
     warn: list[str] = []
 
     rev, rev_end, basis = v.ttm("rev")
-    ebit, ebit_end, _ = v.ttm("ebit")
+    ebit, ebit_end, ebit_basis = v.ttm("ebit")
+    if "RECAST" in (basis, ebit_basis):
+        raise ValueError(f"Prior-year figures for {ticker or facts.cik} were restated after the last annual report "
+                         "(a spin-off or discontinued operations), so a trailing-twelve-month figure would mix two bases.")
     if not (np.isfinite(rev) and rev > 0):
         raise ValueError(f"No revenue filed on EDGAR before {asof:%Y-%m-%d} for {ticker or facts.cik}.")
     if not np.isfinite(ebit):
