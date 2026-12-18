@@ -1,0 +1,76 @@
+ticker,name,group
+AAPL,Apple,US large cap
+MSFT,Microsoft,US large cap
+GOOGL,Alphabet,US large cap
+AMZN,Amazon,US large cap
+META,Meta Platforms,US large cap
+NVDA,NVIDIA,US large cap
+AVGO,Broadcom,US large cap
+ORCL,Oracle,US large cap
+ADBE,Adobe,US large cap
+CRM,Salesforce,US large cap
+KO,Coca-Cola,US large cap
+PEP,PepsiCo,US large cap
+PG,Procter & Gamble,US large cap
+WMT,Walmart,US large cap
+COST,Costco,US large cap
+MCD,McDonald's,US large cap
+NKE,Nike,US large cap
+SBUX,Starbucks,US large cap
+HD,Home Depot,US large cap
+LOW,Lowe's,US large cap
+TGT,Target,US large cap
+JNJ,Johnson & Johnson,US large cap
+PFE,Pfizer,US large cap
+MRK,Merck,US large cap
+UNH,UnitedHealth,US large cap
+ABBV,AbbVie,US large cap
+LLY,Eli Lilly,US large cap
+TMO,Thermo Fisher,US large cap
+XOM,Exxon Mobil,US large cap
+CVX,Chevron,US large cap
+COP,ConocoPhillips,US large cap
+CAT,Caterpillar,US large cap
+DE,Deere,US large cap
+HON,Honeywell,US large cap
+GE,GE Aerospace,US large cap
+UPS,UPS,US large cap
+UNP,Union Pacific,US large cap
+LMT,Lockheed Martin,US large cap
+LIN,Linde,US large cap
+SHW,Sherwin-Williams,US large cap
+NEE,NextEra Energy,US large cap
+DUK,Duke Energy,US large cap
+T,AT&T,US large cap
+VZ,Verizon,US large cap
+CMCSA,Comcast,US large cap
+DIS,Disney,US large cap
+NFLX,Netflix,US large cap
+INTC,Intel,US large cap
+AMD,AMD,US large cap
+QCOM,Qualcomm,US large cap
+TXN,Texas Instruments,US large cap
+CSCO,Cisco,US large cap
+IBM,IBM,US large cap
+TSLA,Tesla,US large cap
+JPM,JPMorgan Chase,US large cap
+RELIANCE.NS,Reliance Industries,India
+TCS.NS,Tata Consultancy Services,India
+INFY.NS,Infosys,India
+ITC.NS,ITC,India
+HINDUNILVR.NS,Hindustan Unilever,India
+LT.NS,Larsen & Toubro,India
+TITAN.NS,Titan,India
+MARUTI.NS,Maruti Suzuki,India
+ASIANPAINT.NS,Asian Paints,India
+HDFCBANK.NS,HDFC Bank,India
+EMAAR.AE,Emaar Properties,UAE
+SALIK.AE,Salik,UAE
+DEWA.AE,DEWA,UAE
+PARKIN.AE,Parkin,UAE
+TECOM.AE,TECOM Group,UAE
+ALDAR.AD,Aldar Properties,UAE
+ADNOCGAS.AD,ADNOC Gas,UAE
+TSCO.L,Tesco,UK
+ULVR.L,Unilever,UK
+AZN.L,AstraZeneca,UK
