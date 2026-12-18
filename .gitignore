@@ -1,7 +1,9 @@
-__pycache__/
 *.pyc
 *.pyo
 .env
-.venv/
-venv/
 .pytest_cache/
+.venv/
+__pycache__/
+data/backtest/cache/
+data/edgar/
+venv/

@@ -21,6 +21,7 @@ import pandas as pd
 import yfinance as yf
 from scipy.optimize import brentq
 
+import baserates
 import priors
 
 DEFAULT_S2C = 1.5
@@ -367,6 +368,12 @@ def _fetch_data_inner(ticker: str) -> dict:
 
     s2c, s2c_src = _compute_s2c(inc_a, cf_a)
     g1, g_long, long_years = _historical_growth(inc_a)
+    rev_usd = base_rev
+    if price_ccy != "USD":
+        try:
+            rev_usd = base_rev * _fx_rate(price_ccy, "USD")
+        except Exception:
+            rev_usd = np.nan        # base rates need a dollar size; skip them rather than guess
 
     fcf = _safe(info.get("freeCashflow")) * fx
     margin_norm, margin_norm_years = _normalised_margin(inc_a)
@@ -379,7 +386,7 @@ def _fetch_data_inner(ticker: str) -> dict:
         debt=debt, leases=leases, minority=minority, preferred=preferred,
         cash=cash, net_claims=net_claims,
         # fundamentals
-        basis=basis, base_rev=base_rev, base_ebit=base_ebit,
+        basis=basis, base_rev=base_rev, base_ebit=base_ebit, rev_usd=rev_usd,
         op_margin=base_ebit / base_rev, tax_rate=tax_rate,
         margin_norm=margin_norm, margin_norm_years=margin_norm_years,
         gross_margin=_safe(info.get("grossMargins")),
@@ -717,7 +724,7 @@ def _use_s2c_prior(data: dict) -> dict:
 
 def compute_model(data: dict, wacc_adj=0.0, erp=None, gn=0.025, horizon=7,
                   margin_override=None, tv_method="perpetuity", mid_year=True,
-                  s2c_override=None, margin_basis="ttm", leases="auto") -> dict:
+                  s2c_override=None, margin_basis="ttm", leases="auto", light=False) -> dict:
     """Run the reverse DCF and the supporting diagnostics.
 
     erp: equity risk premium; None uses the Damodaran premium for the company's country when
@@ -726,6 +733,8 @@ def compute_model(data: dict, wacc_adj=0.0, erp=None, gn=0.025, horizon=7,
     margin_override beats margin_basis. s2c_override replaces the measured sales-to-capital;
     without it an unusable measured value is replaced by the industry prior when one exists.
     leases: "auto" (include for non-US filers), "include" or "exclude".
+    light: skip the sensitivity tables (about 40 extra solves). The batch jobs and the backtest
+    use it; the sensitivity keys are then None.
     """
     data = _apply_leases(data, leases)
     if s2c_override is not None:
@@ -769,6 +778,8 @@ def compute_model(data: dict, wacc_adj=0.0, erp=None, gn=0.025, horizon=7,
 
     implied_g = solve_implied_growth(data, a)
     solve_note = "" if np.isfinite(implied_g) else solve_failure_reason(data, a)
+    rev_usd = data.get("rev_usd", data["base_rev"] if data.get("currency") == "USD" else np.nan)
+    base_rate = baserates.share_above(implied_g, rev_usd, horizon) if np.isfinite(implied_g) else np.nan
 
     if np.isfinite(implied_g):
         projections, pv_fcff_sum, pv_tv = build_projections(implied_g, data, a)
@@ -797,9 +808,12 @@ def compute_model(data: dict, wacc_adj=0.0, erp=None, gn=0.025, horizon=7,
     g_anchor = anchor_growth(data)
     implied_margin = solve_implied_margin(data, a, g_anchor)
 
-    sens_m_x, sens_m_val = sensitivity_margin(data, a)
-    sens_w_x, sens_w_val = sensitivity_wacc(data, a)
-    heat_m, heat_w, heat = sensitivity_2d(data, a)
+    if light:
+        sens_m_x = sens_m_val = sens_w_x = sens_w_val = heat_m = heat_w = heat = None
+    else:
+        sens_m_x, sens_m_val = sensitivity_margin(data, a)
+        sens_w_x, sens_w_val = sensitivity_wacc(data, a)
+        heat_m, heat_w, heat = sensitivity_2d(data, a)
 
     out = {**data, **dict(
         assumptions=a, base_wacc=base_wacc, wacc=wacc, wacc_parts=wacc_parts,
@@ -809,7 +823,7 @@ def compute_model(data: dict, wacc_adj=0.0, erp=None, gn=0.025, horizon=7,
         projections=projections, pv_fcff_sum=pv_fcff_sum, pv_tv=pv_tv,
         total_ev_model=total_ev, tv_pct=tv_pct,
         epv=epv, epv_ev=epv_ev, growth_dependence=growth_dependence, nopat_yield=nopat_yield,
-        g_anchor=g_anchor, implied_margin=implied_margin,
+        g_anchor=g_anchor, implied_margin=implied_margin, base_rate=base_rate,
         sens_m_x=sens_m_x, sens_m_val=sens_m_val,
         sens_w_x=sens_w_x, sens_w_val=sens_w_val,
         heat_m=heat_m, heat_w=heat_w, heat=heat,
