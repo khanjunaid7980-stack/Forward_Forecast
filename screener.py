@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 import engine as e
+import financials as fin
 
 HORIZON = 10
 FLAG_SEP = ";"
@@ -36,7 +37,7 @@ MIN_NAMES_TO_RANK = 3
 GRADE_ORDER = {"A": 0, "B": 1}
 
 COLUMNS = [
-    "ticker", "company", "sector", "industry", "currency", "status", "error", "as_of",
+    "ticker", "company", "sector", "industry", "currency", "lens", "status", "error", "as_of",
     "fit_grade", "fit_flags", "route_hint",
     "rank", "score",
     "implied_g", "g_anchor", "gap", "g_hist", "g_est",
@@ -44,6 +45,7 @@ COLUMNS = [
     "implied_margin", "margin_used", "margin_ttm", "margin_norm", "implied_g_norm",
     "tv_pct", "incr_roic", "wacc", "s2c", "s2c_src",
     "price", "mkt_cap", "ev", "basis", "revenue",
+    "implied_roe", "roe_median", "roe_gap", "pb", "fair_pb",
 ]
 
 
@@ -77,15 +79,33 @@ def load_universe(path) -> pd.DataFrame:
 
 def _nan_row(ticker: str, status: str, error: str, as_of: str) -> dict:
     row = {c: np.nan for c in COLUMNS}
-    row.update(ticker=ticker, status=status, error=error, as_of=as_of)
+    row.update(ticker=ticker, status=status, error=error, as_of=as_of, lens="fcff")
+    return row
+
+
+def _financial_row(ticker: str, fetch_fin, as_of: str) -> dict:
+    try:
+        r = fin.compute_financial(fetch_fin(ticker))
+    except Exception as ex:
+        return _nan_row(ticker, "error", f"financials: {type(ex).__name__}: {str(ex)[:200]}", as_of)
+    row = _nan_row(ticker, "ok", "", as_of)
+    row.update(
+        lens="pb_roe", company=r["company"], sector=r["sector"], industry=r["industry"], currency=r["currency"],
+        fit_grade=r["grade"], fit_flags=FLAG_SEP.join(r["flags"]),
+        route_hint="Check book value and ROE history." if r["grade"] == "ROUTE" else "",
+        implied_roe=r["implied_roe"], roe_median=r["roe_median"], roe_gap=r["roe_gap"], pb=r["pb"], fair_pb=r["fair_pb"],
+        wacc=r["ke"], price=r["price"], mkt_cap=r["mkt_cap"], basis="annual ROE",
+    )
     return row
 
 
 def screen_one(ticker: str, fetch, *, horizon: int = HORIZON, margin_basis: str = "ttm",
-               as_of: str = "") -> dict:
+               as_of: str = "", fetch_fin=None) -> dict:
     """Fetch and model one ticker. Never raises; failures come back as a status row."""
     try:
         d = fetch(ticker)
+    except e.FinancialCompanyError:
+        return _financial_row(ticker, fetch_fin or fin.fetch_financial, as_of)
     except e.UnsupportedCompanyError as ex:
         return _nan_row(ticker, "unsupported", str(ex)[:200], as_of)
     except Exception as ex:                                        # network, data, rate limit
@@ -131,9 +151,9 @@ def _looks_blocked(error: str) -> bool:
         x in text for x in ("no data found", "unauthorized", "invalid crumb", "401"))
 
 
-def run_screen(universe: pd.DataFrame, *, fetch=None, horizon: int = HORIZON, margin_basis: str = "ttm",
-               sleep: float = 1.5, previous: pd.DataFrame | None = None, as_of: str | None = None,
-               max_rate_limits: int = MAX_CONSECUTIVE_RATE_LIMITS, log=print) -> pd.DataFrame:
+def run_screen(universe: pd.DataFrame, *, fetch=None, fetch_fin=None, horizon: int = HORIZON,
+               margin_basis: str = "ttm", sleep: float = 1.5, previous: pd.DataFrame | None = None,
+               as_of: str | None = None, max_rate_limits: int = MAX_CONSECUTIVE_RATE_LIMITS, log=print) -> pd.DataFrame:
     fetch = fetch or e.fetch_data
     as_of = as_of or datetime.now(timezone.utc).date().isoformat()
     prev = (previous.set_index("ticker") if previous is not None and len(previous) else None)
@@ -144,7 +164,8 @@ def run_screen(universe: pd.DataFrame, *, fetch=None, horizon: int = HORIZON, ma
         if stopped:
             row = _nan_row(ticker, "skipped", "Run stopped early: Yahoo kept refusing requests.", as_of)
         else:
-            row = screen_one(ticker, fetch, horizon=horizon, margin_basis=margin_basis, as_of=as_of)
+            row = screen_one(ticker, fetch, horizon=horizon, margin_basis=margin_basis, as_of=as_of,
+                             fetch_fin=fetch_fin)
             if row["status"] == "error" and _looks_blocked(row["error"]):
                 consecutive += 1
                 if consecutive >= max_rate_limits:
@@ -166,25 +187,39 @@ def run_screen(universe: pd.DataFrame, *, fetch=None, horizon: int = HORIZON, ma
 
 
 def add_scores(df: pd.DataFrame, min_names: int = MIN_NAMES_TO_RANK) -> pd.DataFrame:
-    """Score and rank the A and B names. ROUTE, errors and names without a growth anchor stay unranked.
+    """Score and rank the A and B names, separately for each valuation lens.
 
-    score = 100 x average percentile of (a) how far implied growth sits below the plausible
-    anchor and (b) how small the growth-dependent share of EV is. Higher means the price asks
-    less of the company. A names rank above B names. This is a heuristic, not a validated signal.
+    Operating companies (lens "fcff"): score = 100 x average percentile of (a) how far implied
+    growth sits below the plausible anchor and (b) how small the growth-dependent share of EV is.
+    Financials (lens "pb_roe"): score = 100 x percentile of how far the ROE the price needs sits
+    below the median ROE the company has delivered. Higher means the price asks less of the
+    company. A names rank above B names. ROUTE, errors and names missing an input stay unranked.
+    This is a heuristic, not a validated signal.
     """
     df = df.copy()
+    for col, default in (("lens", "fcff"), ("roe_gap", np.nan)):
+        if col not in df:
+            df[col] = default
     df["score"] = np.nan
     df["rank"] = np.nan
-    ok = (df["fit_grade"].isin(list(GRADE_ORDER)) & df["status"].isin(["ok", "stale"])
-          & df["gap"].notna() & df["growth_dependence"].notna())
-    if ok.sum() < min_names:
-        return df
-    sub = df[ok]
-    score = 100 * (0.5 * (-sub["gap"]).rank(pct=True) + 0.5 * (-sub["growth_dependence"]).rank(pct=True))
-    df.loc[ok, "score"] = score
-    order = (pd.DataFrame({"g": sub["fit_grade"].map(GRADE_ORDER), "s": score})
-             .sort_values(["g", "s"], ascending=[True, False]).index)
-    df.loc[order, "rank"] = np.arange(1, len(order) + 1)
+    live = df["fit_grade"].isin(list(GRADE_ORDER)) & df["status"].isin(["ok", "stale"])
+    lens = df["lens"].fillna("fcff")
+    masks = {
+        "fcff": live & (lens == "fcff") & df["gap"].notna() & df["growth_dependence"].notna(),
+        "pb_roe": live & (lens == "pb_roe") & df["roe_gap"].notna(),
+    }
+    for name, ok in masks.items():
+        if ok.sum() < min_names:
+            continue
+        sub = df[ok]
+        if name == "fcff":
+            score = 100 * (0.5 * (-sub["gap"]).rank(pct=True) + 0.5 * (-sub["growth_dependence"]).rank(pct=True))
+        else:
+            score = 100 * (-sub["roe_gap"]).rank(pct=True)
+        df.loc[ok, "score"] = score
+        order = (pd.DataFrame({"g": sub["fit_grade"].map(GRADE_ORDER), "s": score})
+                 .sort_values(["g", "s"], ascending=[True, False]).index)
+        df.loc[order, "rank"] = np.arange(1, len(order) + 1)
     return df
 
 
@@ -199,10 +234,11 @@ def write_outputs(df: pd.DataFrame, outdir, as_of: str) -> tuple[Path, Path]:
 
 
 def read_screen(path) -> pd.DataFrame:
-    text = {c: str for c in ("fit_flags", "route_hint", "error", "s2c_src", "basis")}
+    text = {c: str for c in ("fit_flags", "route_hint", "error", "s2c_src", "basis", "lens")}
     df = pd.read_csv(path, dtype=text)
     for c in ("fit_flags", "route_hint", "error"):
         df[c] = df[c].fillna("")
+    df["lens"] = df["lens"].replace("nan", np.nan).fillna("fcff")
     return df
 
 

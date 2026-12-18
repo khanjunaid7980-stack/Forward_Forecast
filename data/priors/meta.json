@@ -1,0 +1,8 @@
+{
+  "refreshed": "2026-12-17",
+  "us_erp": 0.0446,
+  "sources": [
+    "Damodaran betas.xls, margin.xls, capex.xls, ERPbymonth.xlsx, ctryprem.xlsx",
+    "FRED OECD 10y yields"
+  ]
+}

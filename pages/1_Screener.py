@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 import engine as e
+import financials as fin
 import screener as sc
 
 st.set_page_config(page_title="Screener | Forward Forecast", page_icon="📈", layout="wide")
@@ -71,6 +72,10 @@ if n_stale:
 # ── filters ───────────────────────────────────────────────────────────────────
 sb = st.sidebar
 sb.markdown("## Filters")
+lens_label = sb.radio("Valuation lens", ["Operating companies (reverse DCF)", "Banks and insurers (P/B vs ROE)"],
+                      help="Banks, insurers and brokers cannot be read with a free-cash-flow DCF, so "
+                           "they are ranked on the ROE their price needs instead.")
+LENS = "pb_roe" if lens_label.startswith("Banks") else "fcff"
 grades = sb.multiselect("Fit grade", ["A", "B", "ROUTE"], default=["A", "B"],
                         help="A and B are ranked. ROUTE names are listed without a rank.")
 markets = sb.multiselect("Market", sorted(df["market"].unique()), default=sorted(df["market"].unique()))
@@ -79,10 +84,11 @@ max_dep = sb.slider("Max share of EV that needs growth (%)", 0, 150, 150, 5,
                     help="Lower means more of the price is covered by no-growth value (EPV).")
 query = sb.text_input("Ticker or company contains")
 
-view = live[live["fit_grade"].isin(grades) & live["market"].isin(markets)]
+view = live[(live["lens"] == LENS) & live["fit_grade"].isin(grades) & live["market"].isin(markets)]
 if sectors:
     view = view[view["sector"].isin(sectors)]
-view = view[view["growth_dependence"].isna() | (view["growth_dependence"] * 100 <= max_dep)]
+if LENS == "fcff":
+    view = view[view["growth_dependence"].isna() | (view["growth_dependence"] * 100 <= max_dep)]
 if query.strip():
     q = query.strip().lower()
     view = view[view["ticker"].str.lower().str.contains(q, regex=False)
@@ -90,42 +96,40 @@ if query.strip():
 view = view.sort_values(["rank", "ticker"], na_position="last")
 
 # ── table ─────────────────────────────────────────────────────────────────────
-show = pd.DataFrame({
-    "Rank": view["rank"],
-    "Ticker": view["ticker"],
-    "Company": view["company"],
-    "Grade": view["fit_grade"],
-    "Flags": view["fit_flags"].str.replace(sc.FLAG_SEP, ", ", regex=False),
-    "Implied growth": view["implied_g"] * 100,
-    "Plausible anchor": view["g_anchor"] * 100,
-    "Gap": view["gap"] * 100,
-    "No-growth value / EV": view["epv_ev"] * 100,
-    "Needs growth": view["growth_dependence"] * 100,
-    "Margin needed": view["implied_margin"] * 100,
-    "Margin used": view["margin_used"] * 100,
-    "Score": view["score"],
-})
 pct_col = lambda label: st.column_config.NumberColumn(label, format="%.1f%%")
-st.dataframe(
-    show, hide_index=True, width="stretch", height=min(40 + 35 * max(len(show), 1), 640),
-    column_config={
-        "Rank": st.column_config.NumberColumn("Rank", format="%d"),
-        "Implied growth": pct_col("Implied growth"),
-        "Plausible anchor": pct_col("Plausible anchor"),
-        "Gap": pct_col("Gap"),
-        "No-growth value / EV": pct_col("No-growth value / EV"),
-        "Needs growth": pct_col("Needs growth"),
-        "Margin needed": pct_col("Margin needed"),
-        "Margin used": pct_col("Margin used"),
-        "Score": st.column_config.NumberColumn("Score", format="%.0f"),
+if LENS == "fcff":
+    show = pd.DataFrame({
+        "Rank": view["rank"], "Ticker": view["ticker"], "Company": view["company"], "Grade": view["fit_grade"],
+        "Flags": view["fit_flags"].str.replace(sc.FLAG_SEP, ", ", regex=False),
+        "Implied growth": view["implied_g"] * 100, "Plausible anchor": view["g_anchor"] * 100,
+        "Gap": view["gap"] * 100, "No-growth value / EV": view["epv_ev"] * 100,
+        "Needs growth": view["growth_dependence"] * 100, "Margin needed": view["implied_margin"] * 100,
+        "Margin used": view["margin_used"] * 100, "Score": view["score"],
     })
+    cfg = {c: pct_col(c) for c in ("Implied growth", "Plausible anchor", "Gap", "No-growth value / EV",
+                                   "Needs growth", "Margin needed", "Margin used")}
+else:
+    show = pd.DataFrame({
+        "Rank": view["rank"], "Ticker": view["ticker"], "Company": view["company"], "Grade": view["fit_grade"],
+        "Flags": view["fit_flags"].str.replace(sc.FLAG_SEP, ", ", regex=False),
+        "ROE the price needs": view["implied_roe"] * 100, "Median ROE delivered": view["roe_median"] * 100,
+        "ROE gap": view["roe_gap"] * 100, "P/B": view["pb"], "Fair P/B at median ROE": view["fair_pb"],
+        "Score": view["score"],
+    })
+    cfg = {c: pct_col(c) for c in ("ROE the price needs", "Median ROE delivered", "ROE gap")}
+    cfg["P/B"] = st.column_config.NumberColumn("P/B", format="%.2f")
+    cfg["Fair P/B at median ROE"] = st.column_config.NumberColumn("Fair P/B at median ROE", format="%.2f")
+cfg["Rank"] = st.column_config.NumberColumn("Rank", format="%d")
+cfg["Score"] = st.column_config.NumberColumn("Score", format="%.0f")
+st.dataframe(show, hide_index=True, width="stretch", height=min(40 + 35 * max(len(show), 1), 640),
+             column_config=cfg)
 st.caption(f"{len(show)} names shown. Sorted by rank: grade A before B, then score.")
 st.download_button("Download this view (CSV)", view.to_csv(index=False).encode(),
                    file_name="forward_forecast_screen.csv", mime="text/csv")
 
 # ── inspect one name ──────────────────────────────────────────────────────────
 st.markdown("### Inspect a name")
-options = list(view["ticker"]) or list(live["ticker"])
+options = list(view["ticker"]) or list(live[live["lens"] == LENS]["ticker"])
 if not options:
     st.info("Nothing to inspect with the current filters.")
     st.stop()
@@ -139,29 +143,39 @@ with left:
                 f"{row['industry'] if isinstance(row['industry'], str) else ''}")
     grade = row["fit_grade"]
     flags = [f for f in row["fit_flags"].split(sc.FLAG_SEP) if f]
+    notes = {**e.FIT_NOTES, **fin.FIN_NOTES}
     if grade == "A":
         st.success(f"**Grade A.** {GRADE_HELP['A']}")
     elif grade == "B":
-        st.info("**Grade B.**  \n" + "  \n".join(f"- {e.FIT_NOTES.get(f, f)}" for f in flags))
+        st.info("**Grade B.**  \n" + "  \n".join(f"- {notes.get(f, f)}" for f in flags))
     elif grade == "ROUTE":
-        st.error("**ROUTE.**  \n" + "  \n".join(f"- {e.FIT_NOTES.get(f, f)}" for f in flags)
+        st.error("**ROUTE.**  \n" + "  \n".join(f"- {notes.get(f, f)}" for f in flags)
                  + (f"  \n**Suggested lens:** {row['route_hint']}" if row["route_hint"] else ""))
     if row["status"] == "stale":
         st.warning(f"Today's fetch failed ({row['error']}). Showing values from {row['as_of']}.")
 with right:
-    m = st.columns(2)
-    m[0].metric("Implied growth", pct(row["implied_g"]),
-                help="Revenue CAGR the price needs over the horizon (10 years in the batch run).")
-    m[1].metric("Plausible anchor", pct(row["g_anchor"]),
-                help="Mean of long history and consensus, clipped to 0 to 20%.")
-    m = st.columns(2)
-    m[0].metric("No-growth value / EV", pct(row["epv_ev"], 0), help="EPV = NOPAT / WACC, over market EV.")
-    m[1].metric("Margin needed", pct(row["implied_margin"]),
-                delta=(f"vs {pct(row['margin_used'])} used" if pd.notna(row["margin_used"]) else None),
-                delta_color="off", help="Operating margin the price implies at the anchor growth rate.")
-    if pd.notna(row["implied_g_norm"]):
-        st.caption(f"With the multi-year median margin ({pct(row['margin_norm'])}) the implied "
-                   f"growth would be {pct(row['implied_g_norm'])}.")
+    if row["lens"] == "pb_roe":
+        m = st.columns(2)
+        m[0].metric("ROE the price needs", pct(row["implied_roe"]),
+                    help="g + P/B x (Ke - g): the ROE that justifies today's price to book.")
+        m[1].metric("Median ROE delivered", pct(row["roe_median"]))
+        m = st.columns(2)
+        m[0].metric("P/B", "N/A" if pd.isna(row["pb"]) else f"{row['pb']:.2f}")
+        m[1].metric("Fair P/B at median ROE", "N/A" if pd.isna(row["fair_pb"]) else f"{row['fair_pb']:.2f}")
+    else:
+        m = st.columns(2)
+        m[0].metric("Implied growth", pct(row["implied_g"]),
+                    help="Revenue CAGR the price needs over the horizon (10 years in the batch run).")
+        m[1].metric("Plausible anchor", pct(row["g_anchor"]),
+                    help="Mean of long history and consensus, clipped to 0 to 20%.")
+        m = st.columns(2)
+        m[0].metric("No-growth value / EV", pct(row["epv_ev"], 0), help="EPV = NOPAT / WACC, over market EV.")
+        m[1].metric("Margin needed", pct(row["implied_margin"]),
+                    delta=(f"vs {pct(row['margin_used'])} used" if pd.notna(row["margin_used"]) else None),
+                    delta_color="off", help="Operating margin the price implies at the anchor growth rate.")
+        if pd.notna(row["implied_g_norm"]):
+            st.caption(f"With the multi-year median margin ({pct(row['margin_norm'])}) the implied "
+                       f"growth would be {pct(row['implied_g_norm'])}.")
 
 if st.button("Open the full deep dive", key="open_deep_dive"):
     st.session_state["pending_ticker"] = pick
@@ -176,5 +190,6 @@ with st.expander("How to read this table"):
 - **Needs growth**: one minus the line above. The share of today's price that depends on growth.
 - **Margin needed**: the operating margin that reproduces the price at the anchor growth rate. Far above the margin used means the price is a bet on margin expansion.
 - **Score**: average percentile of (smaller gap) and (smaller growth dependence) within this universe. Relative, not absolute.
+- **Banks and insurers**: ranked on the ROE their price needs (g + P/B x (Ke - g)) against the median ROE they have delivered. Negative gap means the price asks for less than the track record.
 - **Grades**: A no flags, B soft flags, ROUTE the growth-solving model does not fit (no solution, loss-making, returns below cost of capital, terminal value over 100%).
 """)
