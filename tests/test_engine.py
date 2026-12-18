@@ -208,3 +208,19 @@ def test_fetch_rejects_financials(fake_yf, industry):
     fake_yf({**BASE_INFO, "industry": industry})
     with pytest.raises(e.UnsupportedCompanyError):
         e.fetch_data("fake")
+
+
+def test_terminal_growth_is_nearly_irrelevant_under_perpetuity_but_matters_when_growing():
+    """RONIC = WACC makes growth after the horizon value-neutral, so only the (1 + g) factor remains."""
+    d = make_data(op_margin=0.12, base_ebit=12e9, s2c=3.0, mkt_cap=150e9)
+    g = lambda gn, m: e.compute_model(d, gn=gn, tv_method=m, light=True)["implied_g"]
+    perp = abs(g(0.0, "perpetuity") - g(0.05, "perpetuity"))
+    grow = abs(g(0.0, "growing") - g(0.05, "growing"))
+    assert perp < 0.02 and grow > 3 * perp
+
+
+def test_fifteen_year_horizon_solves_and_has_fifteen_projection_rows():
+    d = make_data(op_margin=0.12, base_ebit=12e9, s2c=3.0, mkt_cap=150e9)
+    r = e.compute_model(d, horizon=15)
+    assert np.isfinite(r["implied_g"])
+    assert sum(1 for row in r["projections"] if str(row["Year"]).startswith("Y")) == 15

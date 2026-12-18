@@ -29,13 +29,13 @@ html,body,[class*="css"]{font-family:'Inter',sans-serif;}
 .hero-title{font-size:2.4rem;font-weight:800;letter-spacing:-1px;
   background:linear-gradient(135deg,#e2e8f0 0%,#94a3b8 100%);
   -webkit-background-clip:text;-webkit-text-fill-color:transparent;margin-bottom:.15rem;}
-.hero-sub{color:#475569;font-size:.88rem;margin-bottom:1.5rem;}
+.hero-sub{color:#8492a6;font-size:.92rem;margin-bottom:1.5rem;}
 .kpi-card{background:#111118;border:1px solid #1e1e2e;border-radius:10px;
   padding:.9rem 1.1rem;height:100%;}
-.kpi-label{color:#4b5563;font-size:.65rem;font-weight:700;
+.kpi-label{color:#8492a6;font-size:.7rem;font-weight:700;
   letter-spacing:.1em;text-transform:uppercase;}
 .kpi-value{color:#e2e8f0;font-size:1.45rem;font-weight:700;margin-top:.1rem;line-height:1.2;}
-.kpi-sub{color:#374151;font-size:.72rem;margin-top:.15rem;}
+.kpi-sub{color:#7b8794;font-size:.78rem;margin-top:.15rem;}
 .kpi-good{color:#34d399;}
 .kpi-warn{color:#fbbf24;}
 .kpi-bad{color:#f87171;}
@@ -47,10 +47,10 @@ html,body,[class*="css"]{font-family:'Inter',sans-serif;}
   background:linear-gradient(90deg,#818cf8,#c084fc);
   -webkit-background-clip:text;-webkit-text-fill-color:transparent;}
 .verdict-desc{color:#94a3b8;font-size:.85rem;margin-top:.4rem;line-height:1.6;}
-.section-title{color:#64748b;font-size:.68rem;font-weight:700;
+.section-title{color:#8492a6;font-size:.72rem;font-weight:700;
   letter-spacing:.12em;text-transform:uppercase;
   border-bottom:1px solid #1a1a2e;padding-bottom:.4rem;margin:1.6rem 0 .8rem 0;}
-.tag{display:inline-block;background:#1a1a2a;color:#64748b;border-radius:5px;
+.tag{display:inline-block;background:#1a1a2a;color:#8492a6;border-radius:5px;
   padding:.12rem .55rem;font-size:.68rem;font-weight:600;margin-right:.35rem;}
 .fv-box{background:#0f1729;border:1px solid #1e3a5f;border-radius:10px;padding:1rem 1.2rem;}
 .fv-price{font-size:1.8rem;font-weight:700;color:#38bdf8;}
@@ -115,7 +115,7 @@ def kpi(col, label, value, sub=""):
 
 
 def chart_title(text):
-    st.markdown("<div style='color:#4b5563;font-size:.68rem;font-weight:700;letter-spacing:.1em;"
+    st.markdown("<div style='color:#8492a6;font-size:.72rem;font-weight:700;letter-spacing:.1em;"
                 f"text-transform:uppercase;margin-bottom:.4rem'>{text}</div>", unsafe_allow_html=True)
 
 
@@ -213,9 +213,11 @@ def render_assumptions(raw):
     erp = sb.slider("Equity Risk Premium (%)", 3.0, 12.0, round(erp_default * 100, 2), 0.25,
                     help="Expected return of equities over the risk-free rate. Default: Damodaran's "
                          f"implied premium for the company's country ({raw.get('erp_src') if raw else 'US'}).") / 100
-    gn = sb.slider("Terminal Growth Rate (%)", 0.5, 3.0, 2.5, 0.1,
-                   help="Long-run growth after the forecast horizon. Keep at or below nominal GDP.") / 100
-    horizon = sb.selectbox("Forecast Horizon (years)", [5, 7, 10], index=1,
+    gn = sb.slider("Terminal Growth Rate (%)", 0.0, 5.0, 2.5, 0.1,
+                   help="Long-run growth after the forecast horizon. Keep it at or below long-run nominal "
+                        "growth of the economy (about 2 to 4%). Under the Perpetuity method it moves the "
+                        "result only slightly: see the note under Terminal Value Method.") / 100
+    horizon = sb.selectbox("Forecast Horizon (years)", [5, 7, 10, 15], index=1,
                            help="Number of explicit FCFF projection years (the competitive advantage period).")
     tv_label = sb.radio(
         "Terminal Value Method",
@@ -223,6 +225,13 @@ def render_assumptions(raw):
         help="Perpetuity: growth after the horizon adds no value, as in Rappaport and "
              "Mauboussin's Expectations Investing. Growing: new capital keeps earning the "
              "company's incremental ROIC, so terminal growth adds value when ROIC > WACC.")
+    if tv_label.startswith("Perpetuity"):
+        sb.caption("Terminal growth moves the result only slightly under this method. Growth after the "
+                   "horizon earns just the cost of capital, so it adds no value (only the extra year of "
+                   "cash flow counts). Choose Growing to see its full effect.")
+    else:
+        sb.caption("Terminal growth now adds value in proportion to how far incremental ROIC sits above "
+                   "WACC, so this method is far more sensitive to the rate. Use a modest rate.")
     mid_year = sb.checkbox("Mid-year discounting", value=True,
                            help="Cash flows arrive through the year, not all at year end.")
 
@@ -269,49 +278,51 @@ def render_assumptions(raw):
 
 
 def render_fair_value(r):
-    sb = st.sidebar
-    sb.markdown("---")
-    sb.markdown("## 🎯 Fair Value Calculator")
-    g_user = sb.slider("Your Growth Assumption (%)", -5.0, 50.0, 10.0, 0.5,
-                       help="Your own revenue CAGR thesis. At the market-implied rate "
-                            f"({pct(r['implied_g'])}), fair value equals today's price.") / 100
-    fv = fair_value_at_growth(g_user, r, r["assumptions"])
-    up = fv["upside"]
-    cls = "fv-upside-pos" if (_v(up) and up >= 0) else "fv-upside-neg"
-    sb.markdown(f"""
-    <div class='fv-box'>
-      <div style='color:#64748b;font-size:.68rem;font-weight:700;
-           letter-spacing:.1em;text-transform:uppercase;margin-bottom:.4rem'>
-        Implied Fair Value · {g_user*100:.1f}% Growth
-      </div>
-      <div class='fv-price'>{px(fv['price'])}</div>
-      <div class='{cls}'>{pct(up)} vs current price</div>
-      <div style='color:#374151;font-size:.7rem;margin-top:.4rem'>Implied EV: {bn(fv['ev'])}</div>
-    </div>""", unsafe_allow_html=True)
-
-    sb.markdown("---")
-    sb.markdown("## 🏗️ EV Bridge")
-    line = "<div style='display:flex;justify-content:space-between'><span>{}</span><b style='color:{}'>{}</b></div>"
-    inc_leases = r.get("lease_basis") == "included"
-    rows = [("Market Cap", "#e2e8f0", bn(r["mkt_cap"])),
-            ("+ Debt (incl. leases)" if inc_leases else "+ Debt (ex leases)", "#f87171", bn(r["debt"]))]
-    if r["minority"]:
-        rows.append(("+ Minority Interest", "#f87171", bn(r["minority"])))
-    if r["preferred"]:
-        rows.append(("+ Preferred", "#f87171", bn(r["preferred"])))
-    rows.append(("− Cash & ST Investments", "#34d399", bn(r["cash"])))
-    body = "".join(line.format(*x) for x in rows)
-    sb.markdown(f"""
-    <div style='font-size:.8rem;color:#94a3b8;line-height:2'>
-      {body}
-      <hr style='border-color:#1e1e2e;margin:.3rem 0'>
-      {line.format("<b>Enterprise Value</b>", "#818cf8", bn(r["ev"]))}
-      <div style='color:#374151;font-size:.68rem;line-height:1.4;margin-top:.3rem'>
-        {"Lease liabilities (" + bn(r["leases"]) + ") are included because operating income is before lease interest (IFRS 16)."
-         if inc_leases else
-         "Lease liabilities (" + bn(r["leases"]) + ") are excluded because operating income is already after lease expense."}
-      </div>
-    </div>""", unsafe_allow_html=True)
+    """Fair value at the reader's own growth view, and the market cap to EV bridge, side by side."""
+    left, right = st.columns([1, 1])
+    with left:
+        st.markdown("<div class='section-title' style='margin-top:.4rem'>Fair Value Calculator</div>",
+                    unsafe_allow_html=True)
+        g_user = st.slider("Your Growth Assumption (%)", -5.0, 50.0, 10.0, 0.5,
+                           help="Your own revenue CAGR thesis. At the market-implied rate "
+                                f"({pct(r['implied_g'])}), fair value equals today's price.") / 100
+        fv = fair_value_at_growth(g_user, r, r["assumptions"])
+        up = fv["upside"]
+        cls = "fv-upside-pos" if (_v(up) and up >= 0) else "fv-upside-neg"
+        st.markdown(f"""
+        <div class='fv-box'>
+          <div style='color:#8492a6;font-size:.72rem;font-weight:700;
+               letter-spacing:.1em;text-transform:uppercase;margin-bottom:.4rem'>
+            Implied Fair Value · {g_user*100:.1f}% Growth
+          </div>
+          <div class='fv-price'>{px(fv['price'])}</div>
+          <div class='{cls}'>{pct(up)} vs current price</div>
+          <div style='color:#7b8794;font-size:.78rem;margin-top:.4rem'>Implied EV: {bn(fv['ev'])}</div>
+        </div>""", unsafe_allow_html=True)
+    with right:
+        st.markdown("<div class='section-title' style='margin-top:.4rem'>EV Bridge</div>",
+                    unsafe_allow_html=True)
+        line = "<div style='display:flex;justify-content:space-between'><span>{}</span><b style='color:{}'>{}</b></div>"
+        inc_leases = r.get("lease_basis") == "included"
+        rows = [("Market Cap", "#e2e8f0", bn(r["mkt_cap"])),
+                ("+ Debt (incl. leases)" if inc_leases else "+ Debt (ex leases)", "#f87171", bn(r["debt"]))]
+        if r["minority"]:
+            rows.append(("+ Minority Interest", "#f87171", bn(r["minority"])))
+        if r["preferred"]:
+            rows.append(("+ Preferred", "#f87171", bn(r["preferred"])))
+        rows.append(("− Cash & ST Investments", "#34d399", bn(r["cash"])))
+        body = "".join(line.format(*x) for x in rows)
+        st.markdown(f"""
+        <div style='font-size:.85rem;color:#94a3b8;line-height:2'>
+          {body}
+          <hr style='border-color:#1e1e2e;margin:.3rem 0'>
+          {line.format("<b>Enterprise Value</b>", "#818cf8", bn(r["ev"]))}
+          <div style='color:#7b8794;font-size:.75rem;line-height:1.4;margin-top:.3rem'>
+            {"Lease liabilities (" + bn(r["leases"]) + ") are included because operating income is before lease interest (IFRS 16)."
+             if inc_leases else
+             "Lease liabilities (" + bn(r["leases"]) + ") are excluded because operating income is already after lease expense."}
+          </div>
+        </div>""", unsafe_allow_html=True)
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -365,7 +376,7 @@ if raw is None:
       <div style='color:#e2e8f0;font-size:1.1rem;font-weight:600;margin-bottom:.6rem'>
         Enter a ticker to decode market expectations
       </div>
-      <div style='color:#374151;font-size:.85rem;line-height:1.8'>
+      <div style='color:#7b8794;font-size:.9rem;line-height:1.8'>
         Solves the <b style='color:#818cf8'>Reverse DCF</b>: the revenue CAGR the market
         is pricing into today's stock price. Live data, FCFF model,
         margin × WACC sensitivity heatmap, and fair-value calculator.
@@ -382,8 +393,6 @@ except Exception as e:
     st.stop()
 
 ig, horizon, gn_eff = r["implied_g"], r["assumptions"].horizon, r["assumptions"].gn_eff
-render_fair_value(r)
-
 # ── company header ─────────────────────────────────────────────────────────
 st.markdown(f"""
 <div style='margin:.6rem 0 .4rem 0'>
@@ -394,69 +403,8 @@ st.markdown(f"""
   <span class='tag'>{escape(r['industry'])}</span>
 </div>""", unsafe_allow_html=True)
 
-for w in r["warnings"]:
-    st.warning(w, icon="⚠️")
-
-# ── KPI rows ───────────────────────────────────────────────────────────────
-st.markdown("<div class='section-title'>Market Snapshot</div>", unsafe_allow_html=True)
-cols = st.columns(6)
-kpi(cols[0], "Stock Price", px(r["price"]), "Current")
-kpi(cols[1], "Market Cap", bn(r["mkt_cap"]), "All share classes")
-kpi(cols[2], "Enterprise Value", bn(r["ev"]), "Model target")
-kpi(cols[3], "Revenue", bn(r["base_rev"]), r["basis"])
-kpi(cols[4], "Operating Margin", pct0(r["op_margin"]),
-    f"Model uses {pct0(r['margin'])} ({r['margin_src']})" if r["margin_src"] not in ("TTM", "last FY")
-    else "EBIT / Revenue")
-kpi(cols[5], "WACC", pct0(r["wacc"]), f"Beta {r['beta']:.2f}")
-
-st.markdown("<div class='section-title'>Valuation & Quality Metrics</div>", unsafe_allow_html=True)
-cols2 = st.columns(6)
-kpi(cols2[0], "Trailing P/E", fx(r["pe_trail"]))
-kpi(cols2[1], "Forward P/E", fx(r["pe_fwd"]))
-kpi(cols2[2], "EV / EBITDA", fx(r["ev_ebitda"]), "Yahoo basis")
-kpi(cols2[3], "FCF Yield", pct0(r["fcf_yield"]), f"FCF {bn(r['fcf'])}")
-kpi(cols2[4], "Incremental ROIC", pct0(r["incr_roic"]), f"S2C {r['s2c']:.2f}x × NOPAT margin")
-kpi(cols2[5], "Revenue Growth", pct(r["rev_growth_q"]), "Latest qtr, YoY")
-
-st.markdown("<div class='section-title'>Expectations Check</div>", unsafe_allow_html=True)
-cols3 = st.columns(4)
-kpi(cols3[0], "No-Growth Value / EV", pct0(r["epv_ev"], 0),
-    f"EPV = NOPAT ÷ WACC = {bn(r['epv'])}")
-kpi(cols3[1], "Price Needs Growth For", pct0(r["growth_dependence"], 0),
-    "Share of EV above no-growth value" if (_v(r["growth_dependence"]) and r["growth_dependence"] >= 0)
-    else "Negative: price is below no-growth value")
-kpi(cols3[2], "Plausible Growth Anchor", pct0(r["g_anchor"]),
-    "Mean of long history and consensus, 0 to 20%")
-kpi(cols3[3], "Margin Needed at Anchor", pct0(r["implied_margin"]),
-    f"vs {pct0(r['margin'])} used in the model")
-
 fit = r["fit"]
-if fit["grade"] == "A":
-    st.success("**Model fit: A.** No warning flags. The implied growth rate is a fair reading "
-               "of this price under the assumptions shown.")
-elif fit["grade"] == "B":
-    st.info("**Model fit: B (usable, read with care).**  \n" +
-            "  \n".join(f"- {n}" for n in fit["notes"].values()))
-else:
-    st.error("**Model fit: ROUTE (do not rely on the implied growth rate).**  \n" +
-             "  \n".join(f"- {n}" for n in fit["notes"].values()) +
-             (f"  \n**Suggested lens:** {fit['hint']}" if fit["hint"] else ""))
-
-if _v(r["analyst_tgt"]):
-    at, al, ah = r["analyst_tgt"], r["analyst_lo"], r["analyst_hi"]
-    up_t = at / r["price"] - 1
-    n_an = r.get("analyst_n")
-    st.markdown(f"""
-    <div style='background:#0f1a0f;border:1px solid #14532d;border-radius:8px;
-         padding:.6rem 1rem;margin:.2rem 0 0 0;font-size:.8rem;color:#94a3b8'>
-      🔍 &nbsp;<b style='color:#e2e8f0'>Analyst Consensus</b>
-      &nbsp;·&nbsp; Target: <b style='color:#34d399'>{px(at)}</b>
-      &nbsp;·&nbsp; Range: {px(al)} to {px(ah)}
-      &nbsp;·&nbsp; Upside to Target: <b style='color:{"#34d399" if up_t >= 0 else "#f87171"}'>{pct(up_t)}</b>
-      {f"&nbsp;·&nbsp; {n_an} analysts" if n_an else ""}
-    </div>""", unsafe_allow_html=True)
-
-# ── verdict ────────────────────────────────────────────────────────────────
+# ── verdict: the answer comes first ────────────────────────────────────────
 long_lbl = f"{r['long_years']}-Yr Actual" if r["long_years"] >= 2 else "Multi-Yr Actual"
 hist_anchor = r["g_long"] if _v(r["g_long"]) else r["g1"]
 gap = (ig - hist_anchor) if (_v(ig) and _v(hist_anchor)) else None
@@ -495,6 +443,75 @@ st.markdown(f"""
   </div>
 </div>""", unsafe_allow_html=True)
 
+if fit["grade"] == "A":
+    st.success("**Model fit: A.** No warning flags. The implied growth rate is a fair reading "
+               "of this price under the assumptions shown.")
+elif fit["grade"] == "B":
+    st.info("**Model fit: B (usable, read with care).**  \n" +
+            "  \n".join(f"- {n}" for n in fit["notes"].values()))
+else:
+    st.error("**Model fit: ROUTE (do not rely on the implied growth rate).**  \n" +
+             "  \n".join(f"- {n}" for n in fit["notes"].values()) +
+             (f"  \n**Suggested lens:** {fit['hint']}" if fit["hint"] else ""))
+
+
+# ── model valuation: your own growth view and the EV bridge ─────────────────────────────
+render_fair_value(r)
+
+st.markdown("<div style='height:.7rem'></div>", unsafe_allow_html=True)
+
+# data and model caveats sit under the answer they qualify
+for w in r["warnings"]:
+    st.warning(w, icon="⚠️")
+
+# ── KPI rows ───────────────────────────────────────────────────────────────
+st.markdown("<div class='section-title'>Market Snapshot</div>", unsafe_allow_html=True)
+cols = st.columns(6)
+kpi(cols[0], "Stock Price", px(r["price"]), "Current")
+kpi(cols[1], "Market Cap", bn(r["mkt_cap"]), "All share classes")
+kpi(cols[2], "Enterprise Value", bn(r["ev"]), "Model target")
+kpi(cols[3], "Revenue", bn(r["base_rev"]), r["basis"])
+kpi(cols[4], "Operating Margin", pct0(r["op_margin"]),
+    f"Model uses {pct0(r['margin'])} ({r['margin_src']})" if r["margin_src"] not in ("TTM", "last FY")
+    else "EBIT / Revenue")
+kpi(cols[5], "WACC", pct0(r["wacc"]), f"Beta {r['beta']:.2f}")
+
+st.markdown("<div class='section-title'>Valuation & Quality Metrics</div>", unsafe_allow_html=True)
+cols2 = st.columns(6)
+kpi(cols2[0], "Trailing P/E", fx(r["pe_trail"]))
+kpi(cols2[1], "Forward P/E", fx(r["pe_fwd"]))
+kpi(cols2[2], "EV / EBITDA", fx(r["ev_ebitda"]), "Yahoo basis")
+kpi(cols2[3], "FCF Yield", pct0(r["fcf_yield"]), f"FCF {bn(r['fcf'])}")
+kpi(cols2[4], "Incremental ROIC", pct0(r["incr_roic"]), f"S2C {r['s2c']:.2f}x × NOPAT margin")
+kpi(cols2[5], "Revenue Growth", pct(r["rev_growth_q"]), "Latest qtr, YoY")
+
+st.markdown("<div class='section-title'>Expectations Check</div>", unsafe_allow_html=True)
+cols3 = st.columns(4)
+kpi(cols3[0], "No-Growth Value / EV", pct0(r["epv_ev"], 0),
+    f"EPV = NOPAT ÷ WACC = {bn(r['epv'])}")
+kpi(cols3[1], "Price Needs Growth For", pct0(r["growth_dependence"], 0),
+    "Share of EV above no-growth value" if (_v(r["growth_dependence"]) and r["growth_dependence"] >= 0)
+    else "Negative: price is below no-growth value")
+kpi(cols3[2], "Plausible Growth Anchor", pct0(r["g_anchor"]),
+    "Mean of long history and consensus, 0 to 20%")
+kpi(cols3[3], "Margin Needed at Anchor", pct0(r["implied_margin"]),
+    f"vs {pct0(r['margin'])} used in the model")
+
+if _v(r["analyst_tgt"]):
+    at, al, ah = r["analyst_tgt"], r["analyst_lo"], r["analyst_hi"]
+    up_t = at / r["price"] - 1
+    n_an = r.get("analyst_n")
+    st.markdown(f"""
+    <div style='background:#0f1a0f;border:1px solid #14532d;border-radius:8px;
+         padding:.6rem 1rem;margin:.2rem 0 0 0;font-size:.8rem;color:#94a3b8'>
+      🔍 &nbsp;<b style='color:#e2e8f0'>Analyst Consensus</b>
+      &nbsp;·&nbsp; Target: <b style='color:#34d399'>{px(at)}</b>
+      &nbsp;·&nbsp; Range: {px(al)} to {px(ah)}
+      &nbsp;·&nbsp; Upside to Target: <b style='color:{"#34d399" if up_t >= 0 else "#f87171"}'>{pct(up_t)}</b>
+      {f"&nbsp;·&nbsp; {n_an} analysts" if n_an else ""}
+    </div>""", unsafe_allow_html=True)
+
+
 # ── charts ─────────────────────────────────────────────────────────────────
 m_lbls = [pct0(m) for m in r["sens_m_x"]]
 w_lbls = [pct0(w) for w in r["sens_w_x"]]
@@ -527,7 +544,7 @@ anchor_txt = (f"Colours are centred on historical growth ({pct(hist_anchor)}). "
               "Green = the market asks for less growth than the company has delivered. "
               "Red = it asks for more." if _v(hist_anchor)
               else "Green = lower implied growth · Red = higher implied growth (relative to this table).")
-st.markdown(f"<div style='color:#374151;font-size:.75rem;margin-bottom:.5rem'>{anchor_txt}</div>",
+st.markdown(f"<div style='color:#7b8794;font-size:.8rem;margin-bottom:.5rem'>{anchor_txt}</div>",
             unsafe_allow_html=True)
 st.plotly_chart(chart_heatmap([pct0(m) for m in r["heat_m"]], [pct0(w) for w in r["heat_w"]],
                               r["heat"], hist_anchor), width="stretch")
