@@ -576,7 +576,7 @@ with tab2:
                                        for c in cols_}} for row in r["projections"]]),
                      width="stretch", hide_index=True)
         st.markdown(f"""
-        <div style='font-size:.78rem;color:#64748b;margin-top:.4rem'>
+        <div style='font-size:.78rem;color:#8492a6;margin-top:.4rem'>
           PV of explicit FCFFs: <b style='color:#818cf8'>{bn(r['pv_fcff_sum'])}</b>
           &nbsp;·&nbsp; PV of Terminal Value: <b style='color:#c084fc'>{bn(r['pv_tv'])}</b>
           &nbsp;·&nbsp; Total Modelled EV: <b style='color:#e2e8f0'>{bn(r['total_ev_model'])}</b>
@@ -622,7 +622,7 @@ for chunk in (items[:5], items[5:]):
         </div>""", unsafe_allow_html=True)
 
 st.markdown(f"""
-<div style='color:#1f2937;font-size:.7rem;text-align:center;margin-top:1.5rem'>
+<div style='color:#7b8794;font-size:.75rem;text-align:center;margin-top:1.5rem'>
   For informational purposes only. Not investment advice.
   Data via Yahoo Finance / yfinance. {horizon}-year FCFF reverse DCF solved with Brent's method.
 </div>""", unsafe_allow_html=True)
