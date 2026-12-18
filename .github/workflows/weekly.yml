@@ -1,22 +1,27 @@
-name: nightly-screen
+name: weekly-screen
 
 # Runs the reverse DCF over data/universe/starter.csv and commits data/screen.csv plus a dated
 # copy in data/history/. The Streamlit Screener page only reads those files.
 #
+# Weekly rather than nightly: the screen reads annual and quarterly filings, which change a few
+# times a year, so a daily run adds Yahoo requests (and the blocking that comes with them)
+# without adding information. US names use SEC filings plus Yahoo's price endpoint; other
+# markets use Yahoo.
+#
 # Yahoo Finance sometimes refuses requests from shared cloud IPs. The run stops early after a
 # streak of refusals and keeps the previous values for anything it could not fetch. If it fails
-# every night, run `python screener.py` on your own machine and commit the output instead.
+# every week, run `python screener.py --confirm` on your own machine and commit the output.
 
 on:
   schedule:
-    - cron: "30 22 * * 1-5"      # 22:30 UTC on weekdays, after the US close (02:30 in Dubai)
+    - cron: "0 6 * * 6"          # Saturday 06:00 UTC, after the Friday US close (10:00 in Dubai)
   workflow_dispatch:             # run it by hand from the Actions tab
 
 permissions:
   contents: write
 
 concurrency:
-  group: nightly-screen
+  group: weekly-screen
   cancel-in-progress: false
 
 jobs:
@@ -31,11 +36,14 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-batch.txt
       - run: pip install -r requirements-batch.txt
-      - run: python screener.py --universe data/universe/starter.csv --out data
+      - name: Refresh job postings and market context
+        run: python signals.py --refresh
+        continue-on-error: true
+      - run: python screener.py --universe data/universe/starter.csv --out data --confirm
       - name: Commit results
         run: |
           git config user.name "forward-forecast-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add data/screen.csv data/history
-          git diff --cached --quiet || git commit -m "Nightly screen $(date -u +%F)"
+          git add data/screen.csv data/history data/alt
+          git diff --cached --quiet || git commit -m "Weekly screen $(date -u +%F)"
           git push

@@ -27,19 +27,20 @@ python screener.py --tickers AAPL,KO,NKE --out /tmp/x    # a quick custom run
 | `data/universe/starter.csv` | Tickers to screen (US, India, UAE, UK starter set). Edit freely; only a `ticker` column is required. |
 | `screener.py` | Runs the model per ticker, grades the fit, scores and ranks, writes `data/screen.csv` and a dated copy in `data/history/`. |
 | `pages/1_Screener.py` | Filters, ranked table, per-name explanation, and a button that opens the deep dive. |
-| `.github/workflows/nightly.yml` | Runs the batch on weekdays and commits the output. Start it by hand from the Actions tab the first time. |
+| `.github/workflows/weekly.yml` | Runs the batch every Saturday and commits the output. Start it by hand from the Actions tab the first time. |
 
 How the rank works: for every A and B name, `score` is the average percentile of
 (1) a small gap between implied growth and the plausible anchor and (2) a small share of
 EV that depends on growth. A names rank above B names. ROUTE names, failures and names
-without a growth history are listed but not ranked. **The score is a heuristic and has
-not been backtested.** The dated snapshots in `data/history/` exist so it can be tested
-later; until then, use the table to decide what to research, not what to buy.
+without a growth history are listed but not ranked. **The score is a heuristic. A
+walk-forward test (see below and `docs/BACKTEST.md`) found no evidence that it predicts
+returns.** Use the table to see what each price assumes and to decide what to research,
+not what to buy.
 
 Behaviour you should know about:
 - A failed fetch keeps the previous values and marks the row `stale`, with its old date.
 - After 8 refused requests in a row the run stops early (Yahoo often blocks shared cloud
-  IPs, and a blocked request surfaces as "No data found"). If the nightly job keeps
+  IPs, and a blocked request surfaces as "No data found"). If the weekly job keeps
   failing, run `python screener.py` on your own computer and commit `data/`.
 - GitHub pauses scheduled workflows on a public repository after 60 days without
   repository activity. Re-enable it from the Actions tab if that happens.
@@ -85,12 +86,35 @@ price needs against the median ROE delivered. They are ranked separately in the 
 - `baserates.py`: of S&P 500 companies of similar size, what share sustained the growth the
   price needs for 10 years. A ceiling, because only survivors are in the sample.
 
+## Confirmation signals (Tier 4)
+
+`signals.py` gathers context to read beside the valuation. None of it enters the rank, because
+the backtest found no evidence that the rank predicts returns, and only share dilution has any
+test behind it (exploratory).
+
+| Signal | Source | Tested |
+|---|---|---|
+| Share dilution, buyback yield | SEC filings | Exploratory backtest, IC +0.065 (t 2.6) |
+| Analyst EPS revisions, 30 days | Yahoo | No |
+| Insider open-market purchases, 180 days | Yahoo | No |
+| US sector job postings, year on year | Indeed Hiring Lab (GitHub) | No |
+| Your own series | `data/alt/<TICKER>.csv` | No |
+| Yield curve, high-yield spread, unemployment | FRED | Market context only |
+
+**Your own series.** Drop a CSV with columns `date,value` (and optionally `name`) at
+`data/alt/<TICKER>.csv`, with a dot in the ticker written as an underscore (`SALIK_AE.csv`).
+The screener compares the last three months with the same months a year earlier and sets that
+against reported revenue growth. This is the hook for a toll-trip or card-spend nowcast.
+
+`python screener.py --confirm` adds the signals to a run; `python signals.py --refresh`
+updates the job postings and market context (the weekly workflow does both).
+
 ## Does the rank predict returns? (Tier 5)
 
 Short answer: no evidence that it does. `backtest.py` re-ran the shipped screener at 55
 quarter-ends (2013 to 2026) on what had been filed by each date, for the non-financial S&P 500,
-and compared the rank with the next 3, 6 and 12 months. Mean rank IC was 0.000, -0.008 and
--0.012; a random ranking matched it 92% of the time. Full tables, caveats and the plain-English
+and compared the rank with the next 3, 6 and 12 months. Mean rank IC was 0.001, -0.005 and
+-0.005; a random ranking matched it 70% of the time. Full tables, caveats and the plain-English
 reading are in `docs/BACKTEST.md`. Treat the screener as an expectations diagnostic and a
 research-prioritisation funnel, not a return forecast.
 

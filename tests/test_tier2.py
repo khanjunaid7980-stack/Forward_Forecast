@@ -271,3 +271,22 @@ def test_page_lens_switch_shows_the_bank_table(tmp_path, monkeypatch):
     assert not at.exception
     shown = at.dataframe[0].value
     assert list(shown["Ticker"]) == ["BK1", "BK2", "BK3"] and "ROE gap" in shown.columns
+
+
+@pytest.mark.parametrize("gics, expected", [
+    ("Interactive Media & Services", "Software (Internet)"),               # Alphabet and Meta are not telecoms
+    ("Technology Hardware, Storage & Peripherals", "Computers/Peripherals"),  # Apple is not software
+    ("Consumer Staples Merchandise Retail", "Retail (General)"),          # Walmart and Costco are not food processors
+    ("Integrated Oil & Gas", "Oil/Gas (Integrated)"),
+    ("Household Products", "Household Products"),
+    ("Data Center REITs", "R.E.I.T."),
+    ("Broadline Retail", "Retail (General)"),
+])
+def test_gics_sub_industries_map_to_damodaran(gics, expected):
+    assert priors.map_industry(gics, "N/A") == expected
+
+
+def test_every_gics_rule_names_a_real_damodaran_industry():
+    import pandas as pd
+    names = set(pd.read_csv(Path(__file__).parent.parent / "data" / "priors" / "industry.csv")["industry"])
+    assert {v for v in priors.GICS_SUB.values()} <= names

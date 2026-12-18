@@ -325,7 +325,7 @@ def test_make_fetch_prefers_edgar_and_falls_back_to_yahoo(monkeypatch):
         return {"source": "edgar", "t": t}
 
     monkeypatch.setattr(edgar, "fetch_us", fake_us)
-    monkeypatch.setattr(e, "fetch_data", lambda t: (calls.append(("yahoo", t)), {"source": "yahoo", "t": t})[1])
+    monkeypatch.setattr(e, "fetch_data", lambda t, **_: (calls.append(("yahoo", t)), {"source": "yahoo", "t": t})[1])
     monkeypatch.setattr(edgar, "fetch_facts", lambda cik: (_ for _ in ()).throw(RuntimeError("offline")))
     f = sc.make_fetch(uni, "auto", log=lambda *_: None)
     assert f("AAA")["source"] == "edgar"
@@ -346,3 +346,118 @@ def test_screen_rows_carry_quality_and_base_rate(monkeypatch):
     assert row["source"] == "edgar" and row["q_grade"] == "CAUTION" and row["q_flags"] == "DILUTION"
     assert row["piotroski"] == 6.0 and np.isfinite(row["base_rate"])
     assert list(row.keys()) == sc.COLUMNS
+
+
+# ── routing financials and chained registrants ────────────────────────────────
+
+def test_banks_are_routed_to_the_financials_lens_but_payment_networks_are_not(monkeypatch):
+    assert edgar.is_financial(19617)               # JPMorgan, Diversified Banks
+    assert not edgar.is_financial(1403161)         # Visa, Transaction & Payment Processing Services
+    assert not edgar.is_financial(320193)          # Apple
+    assert not edgar.is_financial(999999999)       # unknown identifier
+    with pytest.raises(e.FinancialCompanyError):
+        edgar.fetch_us("JPM", 19617)
+    row = sc.screen_one("JPM", lambda t: edgar.fetch_us(t, 19617),
+                        fetch_fin=lambda t: (_ for _ in ()).throw(RuntimeError("blocked")))
+    assert row["lens"] == "pb_roe"                 # routed to the bank lens, whatever the fetch then does
+
+
+def test_a_new_holding_company_inherits_the_old_registrants_history(monkeypatch):
+    new = edgar.Facts(pd.DataFrame({"item": ["rev"], "prio": [0], "tag": ["Revenues"], "start": [pd.Timestamp("2025-01-01")],
+                                    "end": [pd.Timestamp("2025-12-31")], "val": [10.0], "filed": [pd.Timestamp("2026-02-01")],
+                                    "form": ["10-K"]}), cik=2115436, name="New Co")
+    old = edgar.Facts(new.df.assign(start=pd.Timestamp("2024-01-01"), end=pd.Timestamp("2024-12-31"), val=8.0,
+                                    filed=pd.Timestamp("2025-02-01")), cik=34088, name="Old Co")
+    monkeypatch.setattr(edgar, "_fetch_one", lambda cik, r, c: {2115436: new, 34088: old}[cik])
+    f = edgar.fetch_facts(2115436)
+    assert list(f.view("2026-06-01").annual("rev")) == [8.0, 10.0] and f.name == "New Co"
+
+
+def test_make_fetch_lets_a_bank_reach_the_router_instead_of_retrying_on_yahoo(monkeypatch):
+    uni = pd.DataFrame({"ticker": ["JPM"], "name": "", "group": "", "cik": ["19617"]})
+    monkeypatch.setattr(e, "fetch_data", lambda t, **_: pytest.fail("Yahoo must not be tried for a bank"))
+    with pytest.raises(e.FinancialCompanyError):
+        sc.make_fetch(uni, "auto", log=lambda *_: None)("JPM")
+
+
+# ── the app falls back on SEC filings when Yahoo's company record is refused ──
+
+def test_fetch_data_falls_back_to_sec_filings_for_a_us_large_cap(monkeypatch):
+    def refused(t):
+        raise ValueError(f"No data found for '{t}'. Check the symbol.")
+
+    monkeypatch.setattr(e, "_fetch_data_inner", refused)
+    monkeypatch.setattr(edgar, "fetch_us", lambda t, cik: {"source": "edgar", "ticker": t, "cik": cik, "warnings": []})
+    d = e.fetch_data("nke")
+    assert d["source"] == "edgar" and d["cik"] == edgar.cik_of("NKE") and "SEC filings" in d["warnings"][0]
+    with pytest.raises(ValueError, match="No data found"):
+        e.fetch_data("RELIANCE.NS")                    # not an S&P 500 name: the original error stands
+    with pytest.raises(ValueError, match="No data found"):
+        e.fetch_data("NKE", fallback=False)            # Yahoo only, when asked
+
+
+def test_a_failing_fallback_reports_the_original_yahoo_error(monkeypatch):
+    monkeypatch.setattr(e, "_fetch_data_inner", lambda t: (_ for _ in ()).throw(ValueError("No data found for 'KO'.")))
+    monkeypatch.setattr(edgar, "fetch_us", lambda t, cik: (_ for _ in ()).throw(RuntimeError("sec down")))
+    with pytest.raises(ValueError, match="No data found"):
+        e.fetch_data("KO")
+
+
+def test_a_bank_in_fallback_surfaces_as_a_financial_company(monkeypatch):
+    monkeypatch.setattr(e, "_fetch_data_inner", lambda t: (_ for _ in ()).throw(ValueError("No data found")))
+    with pytest.raises(e.FinancialCompanyError):
+        e.fetch_data("JPM")
+
+
+def test_us_bank_inputs_from_filings_feed_the_pb_roe_lens(tmp_path, monkeypatch):
+    import financials as fin
+    yrs = range(2020, 2025)
+    rows = dict(ni={y: 10.0 + y - 2020 for y in yrs}, equity={y: 100.0 for y in yrs}, dil={y: 1e6 for y in yrs},
+                assets={y: 1000.0 for y in yrs})
+    f = company(rows, "Bank Co")
+    monkeypatch.setattr(pricedata, "live_inputs", lambda t: dict(
+        price=50.0, beta=1.0, splits=pd.Series(dtype=float), asof=pd.Timestamp("2025-06-02")))
+    monkeypatch.setattr(e, "_risk_free", lambda: (0.04, "10Y UST (live)"))
+    d = edgar.fetch_financial_us("BNK", 19617, facts=f)
+    assert d["mkt_cap"] == pytest.approx(50 * 1e6) and d["book"] == 100.0 and d["pb"] == pytest.approx(d["mkt_cap"] / d["book"])
+    assert len(d["roe_years"]) >= 4 and d["roe_years"][-1] == pytest.approx(0.14)
+    r = fin.compute_financial(d)
+    assert r["grade"] in ("A", "B", "ROUTE") and np.isfinite(r["ke"])
+
+
+def test_cash_includes_short_term_investments_under_the_current_asc_326_tag():
+    """Nike-style balance sheet: the securities line moved to a newer tag after 2022."""
+    tags = {
+        "CashAndCashEquivalentsAtCarryingValue": ("USD", [rec(None, "2026-08-31", 6.9e9, "2026-10-02", "10-Q")]),
+        "ShortTermInvestments": ("USD", [rec(None, "2011-05-31", 2.58e9, "2011-07-15")]),
+        "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent":
+            ("USD", [rec(None, "2026-08-31", 1.465e9, "2026-10-02", "10-Q")]),
+    }
+    f = edgar.Facts(edgar.compact(js_of(tags, "Nikeish")), cik=3, name="Nikeish")
+    v = f.view("2026-11-01")
+    b = edgar.balance_items(v, pd.Timestamp("2026-08-31"))
+    assert b["cash"] == pytest.approx(6.9e9 + 1.465e9)           # the 2011 tag must not shadow the newer one
+
+
+def _recast_company(prior_ytd_now: float) -> edgar.Facts:
+    """FY2025 10-K filed Feb 2026; Q3 2026 10-Q restates 9M 2025 (a spin-off moved to discontinued operations)."""
+    tag = "RevenueFromContractWithCustomerExcludingAssessedTax"
+    recs = [
+        rec("2024-01-01", "2024-12-31", 100.0, "2025-02-20"),
+        rec("2025-01-01", "2025-09-30", 76.0, "2025-10-23", "10-Q"),            # 9M 2025 as first filed
+        rec("2025-01-01", "2025-12-31", 100.0, "2026-02-20"),                  # FY2025
+        rec("2026-01-01", "2026-09-30", 78.0, "2026-10-22", "10-Q"),           # 9M 2026
+        rec("2025-01-01", "2025-09-30", prior_ytd_now, "2026-10-22", "10-Q"),  # 9M 2025 comparative, maybe recast
+    ]
+    return edgar.Facts(edgar.compact(js_of({tag: ("USD", recs)})), cik=4, name="Spin Co")
+
+
+def test_a_restated_comparative_blocks_a_mixed_basis_ttm():
+    plain = _recast_company(76.0).view("2026-12-01").ttm("rev")
+    assert plain[2] == "TTM" and plain[0] == pytest.approx(100 + 78 - 76)      # nothing restated: normal TTM
+    small = _recast_company(76.5).view("2026-12-01").ttm("rev")
+    assert small[2] == "TTM"                                                  # a 0.7% tweak is not a recast
+    recast = _recast_company(40.0).view("2026-12-01").ttm("rev")
+    assert recast[2] == "RECAST" and np.isnan(recast[0])
+    with pytest.raises(ValueError, match="restated"):
+        edgar.build_data(_recast_company(40.0), "2026-12-01", 100.0, mkt_cap=1e9)

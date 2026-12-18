@@ -5,11 +5,11 @@ Batch screen: run the reverse DCF over a universe and write ranked CSV snapshots
 
 Outputs
     data/screen.csv               latest snapshot, read by the Streamlit Screener page
-    data/history/YYYY-MM-DD.csv   dated copy, so a backtest can be built later
+    data/history/YYYY-MM-DD.csv   dated copy, so changes in the rank can be followed over time
 
 Design rules
 - Rank, never price. The score orders names by "how little does the price ask of the
-  company"; it is not a target price and it has not been backtested.
+  company"; it is not a target price. A walk-forward test (docs/BACKTEST.md) found no evidence that it predicts returns.
 - Every row carries the fit grade and reason codes from engine.model_fit().
 - A failed fetch never deletes a good row: the previous values are carried forward
   and marked "stale".
@@ -31,6 +31,7 @@ import edgar
 import engine as e
 import financials as fin
 import quality as qual
+import signals
 
 HORIZON = 10
 FLAG_SEP = ";"
@@ -50,6 +51,7 @@ COLUMNS = [
     "implied_roe", "roe_median", "roe_gap", "pb", "fair_pb",
     "source", "base_rate", "q_grade", "q_flags", "piotroski", "altman_z", "beneish_m", "accruals",
     "dilution_3y", "interest_cover",
+    "buyback_yield", "rev_net_30d", "insider_buyers", "sector_postings_yoy", "alt_yoy", "confirm_flags", "confirm_text",
 ]
 
 
@@ -77,12 +79,8 @@ def load_universe(path) -> pd.DataFrame:
         if col not in df.columns:
             df[col] = ""
     # US names that are in the S&P 500 get their SEC identifier automatically.
-    sp = edgar._gics()
-    if len(sp):
-        by_symbol = {str(sym).replace(".", "-").upper(): str(int(cik)) for sym, cik in
-                     pd.read_csv(Path(edgar.__file__).parent / "data" / "universe" / "sp500.csv")[["Symbol", "CIK"]].values}
-        fill = df["cik"].eq("") & df["ticker"].map(market_of).eq("US")
-        df.loc[fill, "cik"] = df.loc[fill, "ticker"].map(by_symbol).fillna("")
+    fill = df["cik"].eq("") & df["ticker"].map(market_of).eq("US")
+    df.loc[fill, "cik"] = df.loc[fill, "ticker"].map(lambda t: str(edgar.cik_of(t) or ""))
     return df[["ticker", "name", "group", "cik"]]
 
 
@@ -98,7 +96,9 @@ def _financial_row(ticker: str, fetch_fin, as_of: str) -> dict:
     try:
         r = fin.compute_financial(fetch_fin(ticker))
     except Exception as ex:
-        return _nan_row(ticker, "error", f"financials: {type(ex).__name__}: {str(ex)[:200]}", as_of)
+        row = _nan_row(ticker, "error", f"financials: {type(ex).__name__}: {str(ex)[:200]}", as_of)
+        row["lens"] = "pb_roe"                    # it is a bank, even if its figures could not be fetched today
+        return row
     row = _nan_row(ticker, "ok", "", as_of)
     row.update(
         lens="pb_roe", company=r["company"], sector=r["sector"], industry=r["industry"], currency=r["currency"],
@@ -111,7 +111,7 @@ def _financial_row(ticker: str, fetch_fin, as_of: str) -> dict:
 
 
 def screen_one(ticker: str, fetch, *, horizon: int = HORIZON, margin_basis: str = "ttm",
-               as_of: str = "", fetch_fin=None, light: bool = False) -> dict:
+               as_of: str = "", fetch_fin=None, light: bool = False, confirm=None) -> dict:
     """Fetch and model one ticker. Never raises; failures come back as a status row."""
     try:
         d = fetch(ticker)
@@ -143,7 +143,13 @@ def screen_one(ticker: str, fetch, *, horizon: int = HORIZON, margin_basis: str 
         tv_pct=r["tv_pct"], incr_roic=r["incr_roic"], wacc=r["wacc"], s2c=r["s2c"], s2c_src=r["s2c_src"],
         price=r["price"], mkt_cap=r["mkt_cap"], ev=r["ev"], basis=r["basis"], revenue=r["base_rev"],
         source=d.get("source", "yahoo"), base_rate=r.get("base_rate", np.nan),
+        buyback_yield=d.get("buyback_yield", np.nan),
     )
+    if confirm is not None:                      # context for the analyst; never part of the score
+        try:
+            row.update(signals.as_columns(confirm(d, ticker)))
+        except Exception:                        # noqa: BLE001
+            pass
     q = d.get("quality")
     if q:
         row.update(q_grade=q["q_grade"], q_flags=FLAG_SEP.join(q["q_flags"]), piotroski=q["piotroski"],
@@ -170,11 +176,13 @@ def make_fetch(universe: pd.DataFrame, source: str = "auto", log=print):
         if cik and source in ("auto", "edgar"):
             try:
                 return edgar.fetch_us(ticker, cik)
+            except e.UnsupportedCompanyError:            # a bank: let the screener route it, do not retry on Yahoo
+                raise
             except Exception as ex:                      # noqa: BLE001
                 if source == "edgar":
                     raise
                 log(f"  {ticker}: EDGAR path failed ({type(ex).__name__}: {str(ex)[:80]}); trying Yahoo")
-        d = e.fetch_data(ticker)
+        d = e.fetch_data(ticker, fallback=False)   # "yahoo" and the non-US route really mean Yahoo
         if cik:
             try:
                 d["quality"] = qual.quality(edgar.fetch_facts(cik).view())
@@ -201,9 +209,18 @@ def _looks_blocked(error: str) -> bool:
         x in text for x in ("no data found", "unauthorized", "invalid crumb", "401"))
 
 
+def make_confirm():
+    """Callback that gathers confirmation signals, using Yahoo for revisions and insiders."""
+    def confirm(d: dict, ticker: str) -> list:
+        import yfinance as yf
+        return signals.collect(d, ticker, yf.Ticker(ticker))
+    return confirm
+
+
 def run_screen(universe: pd.DataFrame, *, fetch=None, fetch_fin=None, horizon: int = HORIZON,
                margin_basis: str = "ttm", sleep: float = 1.5, previous: pd.DataFrame | None = None,
-               as_of: str | None = None, max_rate_limits: int = MAX_CONSECUTIVE_RATE_LIMITS, log=print) -> pd.DataFrame:
+               as_of: str | None = None, max_rate_limits: int = MAX_CONSECUTIVE_RATE_LIMITS, log=print,
+               confirm=None) -> pd.DataFrame:
     fetch = fetch or e.fetch_data
     as_of = as_of or datetime.now(timezone.utc).date().isoformat()
     prev = (previous.set_index("ticker") if previous is not None and len(previous) else None)
@@ -215,7 +232,7 @@ def run_screen(universe: pd.DataFrame, *, fetch=None, fetch_fin=None, horizon: i
             row = _nan_row(ticker, "skipped", "Run stopped early: Yahoo kept refusing requests.", as_of)
         else:
             row = screen_one(ticker, fetch, horizon=horizon, margin_basis=margin_basis, as_of=as_of,
-                             fetch_fin=fetch_fin)
+                             fetch_fin=fetch_fin, confirm=confirm)
             if row["status"] == "error" and _looks_blocked(row["error"]):
                 consecutive += 1
                 if consecutive >= max_rate_limits:
@@ -284,14 +301,15 @@ def write_outputs(df: pd.DataFrame, outdir, as_of: str) -> tuple[Path, Path]:
 
 
 def read_screen(path) -> pd.DataFrame:
-    text = {c: str for c in ("fit_flags", "route_hint", "error", "s2c_src", "basis", "lens")}
+    text = {c: str for c in ("fit_flags", "route_hint", "error", "s2c_src", "basis", "lens", "confirm_flags",
+                             "confirm_text", "q_flags", "q_grade", "source")}
     df = pd.read_csv(path, dtype=text)
-    for c in ("fit_flags", "route_hint", "error"):
-        df[c] = df[c].fillna("")
-    df["lens"] = df["lens"].replace("nan", np.nan).fillna("fcff")
     for c in COLUMNS:                          # snapshots written by an older version lack newer columns
         if c not in df.columns:
             df[c] = np.nan
+    for c in ("fit_flags", "route_hint", "error", "confirm_flags", "confirm_text", "q_flags"):
+        df[c] = df[c].astype(object).fillna("")
+    df["lens"] = df["lens"].replace("nan", np.nan).fillna("fcff")
     return df
 
 
@@ -308,6 +326,8 @@ def main(argv=None) -> int:
     ap.add_argument("--limit", type=int, help="Only the first N tickers (for a quick test).")
     ap.add_argument("--source", default="auto", choices=("auto", "yahoo", "edgar"),
                     help="auto: EDGAR for US names that have a CIK, Yahoo for the rest.")
+    ap.add_argument("--confirm", action="store_true",
+                    help="Also gather confirmation signals (revisions, insiders, hiring, alt data). Slower; not in the score.")
     args = ap.parse_args(argv)
 
     if args.tickers:
@@ -323,11 +343,10 @@ def main(argv=None) -> int:
     as_of = datetime.now(timezone.utc).date().isoformat()
     if args.tickers:                       # ad-hoc tickers: look up SEC identifiers like a file would
         fill = uni["ticker"].map(market_of).eq("US")
-        sp = pd.read_csv(Path(edgar.__file__).parent / "data" / "universe" / "sp500.csv")
-        by_symbol = {str(a).replace(".", "-").upper(): str(int(b)) for a, b in sp[["Symbol", "CIK"]].values}
-        uni.loc[fill, "cik"] = uni.loc[fill, "ticker"].map(by_symbol).fillna("")
+        uni.loc[fill, "cik"] = uni.loc[fill, "ticker"].map(lambda t: str(edgar.cik_of(t) or ""))
     df = run_screen(uni, fetch=make_fetch(uni, args.source), horizon=args.horizon,
-                    margin_basis=args.margin_basis, sleep=args.sleep, previous=previous, as_of=as_of)
+                    margin_basis=args.margin_basis, sleep=args.sleep, previous=previous, as_of=as_of,
+                    confirm=make_confirm() if args.confirm else None)
     latest, dated = write_outputs(df, out, as_of)
 
     counts = df["status"].value_counts().to_dict()

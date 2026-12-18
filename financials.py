@@ -33,8 +33,23 @@ FIN_NOTES = {
 HARD = ("NEG_EQUITY", "NO_ROE", "KE_BELOW_G")
 
 
-def fetch_financial(ticker: str) -> dict:
-    """Market and book data for a financial company (network, uses yfinance)."""
+def fetch_financial(ticker: str, fallback: bool = True) -> dict:
+    """Market and book data for a financial company: Yahoo, or SEC filings when Yahoo refuses (US large caps)."""
+    try:
+        return _fetch_financial_yahoo(ticker)
+    except Exception:
+        if fallback:
+            import edgar
+            cik = edgar.cik_of(ticker.upper().strip())
+            if cik is not None:
+                try:
+                    return edgar.fetch_financial_us(ticker.upper().strip(), cik)
+                except Exception:
+                    pass
+        raise
+
+
+def _fetch_financial_yahoo(ticker: str) -> dict:
     ticker = ticker.upper().strip()
     tk = yf.Ticker(ticker)
     info = tk.info or {}

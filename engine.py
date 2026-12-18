@@ -137,20 +137,48 @@ def _is_rate_limit(exc: Exception) -> bool:
     return any(x in s for x in ("too many requests", "rate limit", "429"))
 
 
-def fetch_data(ticker: str) -> dict:
-    """Fetch with up to 3 attempts on rate-limit errors (3 s / 6 s backoff)."""
+def fetch_data(ticker: str, fallback: bool = True) -> dict:
+    """Fetch with up to 3 attempts on rate-limit errors (3 s / 6 s backoff).
+
+    If Yahoo's company record cannot be had (it is often refused from cloud IPs) and the ticker is
+    an S&P 500 member, the data is rebuilt from SEC filings plus Yahoo's price endpoint instead.
+    """
     ticker = ticker.upper().strip()
     if not ticker:
         raise ValueError("Enter a ticker symbol.")
     for attempt in range(3):
         try:
             return _fetch_data_inner(ticker)
+        except UnsupportedCompanyError:
+            raise
         except Exception as exc:
             if _is_rate_limit(exc) and attempt < 2:
                 time.sleep(3 * 2 ** attempt)
                 continue
+            if fallback:
+                d = _sec_fallback(ticker, exc)
+                if d is not None:
+                    return d
             raise
     raise RuntimeError("unreachable")
+
+
+def _sec_fallback(ticker: str, original: Exception) -> dict | None:
+    """Data from SEC filings for a US large cap when Yahoo's company record failed; None if not possible."""
+    try:
+        import edgar
+        cik = edgar.cik_of(ticker)
+        if cik is None:
+            return None
+        d = edgar.fetch_us(ticker, cik)          # raises FinancialCompanyError for banks and insurers
+    except UnsupportedCompanyError:
+        raise
+    except Exception:
+        return None
+    d["warnings"] = list(d.get("warnings", [])) + [
+        "Yahoo's company record was unavailable, so this was built from SEC filings and Yahoo prices. "
+        "Analyst growth and forward P/E are not available in this mode."]
+    return d
 
 
 def _fx_rate(from_ccy: str, to_ccy: str) -> float:

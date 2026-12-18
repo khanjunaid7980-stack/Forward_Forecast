@@ -56,7 +56,8 @@ INDUSTRY_RULES = [
     (r"asset management", "Investments & Asset Management"),
     (r"mortgage finance|credit services|financial conglomerates|shell companies", "Financial Svcs. (Non-bank & Insurance)"),
     (r"software.*(application|infrastructure)|information technology services", "Software (System & Application)"),
-    (r"software.*(internet)|internet content|internet retail|electronic gaming", "Software (Internet)"),
+    (r"internet retail", "Retail (General)"),
+    (r"software.*(internet)|internet content|electronic gaming", "Software (Internet)"),
     (r"semiconductor equipment", "Semiconductor Equip"),
     (r"semiconductor", "Semiconductor"),
     (r"consumer electronics|computer hardware", "Computers/Peripherals"),
@@ -70,7 +71,8 @@ INDUSTRY_RULES = [
     (r"beverages.*(brewers|wineries|distillers)", "Beverage (Alcoholic)"),
     (r"beverages", "Beverage (Soft)"),
     (r"tobacco", "Tobacco"),
-    (r"household|personal products|packaged foods|confectioners|farm products", "Food Processing"),
+    (r"household|personal products", "Household Products"),
+    (r"packaged foods|confectioners|farm products", "Food Processing"),
     (r"grocery|food distribution", "Retail (Grocery and Food)"),
     (r"discount stores|department stores", "Retail (General)"),
     (r"home improvement", "Retail (Building Supply)"),
@@ -130,8 +132,82 @@ SECTOR_FALLBACK = {
 FALLBACK_ALL = "Total Market (without financials)"
 
 
+# GICS sub-industry (S&P 500 constituents list) to Damodaran industry. Exact, lower-case. The regexes above were
+# written for Yahoo's labels and misplace many GICS names (Alphabet as a telecom, Apple as software, Walmart as food).
+GICS_SUB = {
+    "advertising": "Advertising", "broadcasting": "Broadcasting", "cable & satellite": "Cable TV",
+    "integrated telecommunication services": "Telecom. Services", "interactive home entertainment": "Software (Entertainment)",
+    "interactive media & services": "Software (Internet)", "movies & entertainment": "Entertainment",
+    "publishing": "Publishing & Newspapers", "wireless telecommunication services": "Telecom (Wireless)",
+    "apparel retail": "Retail (Special Lines)", "apparel, accessories & luxury goods": "Apparel",
+    "automobile manufacturers": "Auto & Truck", "automotive parts & equipment": "Auto Parts",
+    "automotive retail": "Retail (Automotive)", "broadline retail": "Retail (General)",
+    "casinos & gaming": "Hotel/Gaming", "computer & electronics retail": "Retail (Special Lines)",
+    "distributors": "Retail (Distributors)",
+    "footwear": "Shoe", "home improvement retail": "Retail (Building Supply)", "homebuilding": "Homebuilding",
+    "homefurnishing retail": "Retail (Special Lines)", "hotels, resorts & cruise lines": "Hotel/Gaming",
+    "household appliances": "Furn/Home Furnishings", "leisure products": "Recreation",
+    "other specialty retail": "Retail (Special Lines)", "restaurants": "Restaurant/Dining",
+    "specialized consumer services": "Business & Consumer Services",
+    "agricultural products & services": "Farming/Agriculture", "consumer staples merchandise retail": "Retail (General)",
+    "distillers & vintners": "Beverage (Alcoholic)", "brewers": "Beverage (Alcoholic)",
+    "food distributors": "Food Wholesalers", "food retail": "Retail (Grocery and Food)",
+    "household products": "Household Products", "packaged foods & meats": "Food Processing",
+    "personal care products": "Household Products", "soft drinks & non-alcoholic beverages": "Beverage (Soft)",
+    "tobacco": "Tobacco",
+    "integrated oil & gas": "Oil/Gas (Integrated)", "oil & gas equipment & services": "Oilfield Svcs/Equip.",
+    "oil & gas exploration & production": "Oil/Gas (Production and Exploration)",
+    "oil & gas refining & marketing": "Oil/Gas Distribution", "oil & gas storage & transportation": "Oil/Gas Distribution",
+    "coal & consumable fuels": "Coal & Related Energy",
+    "asset management & custody banks": "Investments & Asset Management",
+    "commercial & residential mortgage finance": "Financial Svcs. (Non-bank & Insurance)",
+    "consumer finance": "Financial Svcs. (Non-bank & Insurance)", "diversified banks": "Bank (Money Center)",
+    "financial exchanges & data": "Brokerage & Investment Banking", "insurance brokers": "Insurance (General)",
+    "investment banking & brokerage": "Brokerage & Investment Banking", "life & health insurance": "Insurance (Life)",
+    "multi-sector holdings": "Financial Svcs. (Non-bank & Insurance)", "multi-line insurance": "Insurance (General)",
+    "property & casualty insurance": "Insurance (Prop/Cas.)", "regional banks": "Banks (Regional)",
+    "reinsurance": "Reinsurance", "transaction & payment processing services": "Financial Svcs. (Non-bank & Insurance)",
+    "biotechnology": "Drugs (Biotechnology)", "health care distributors": "Healthcare Support Services",
+    "health care equipment": "Healthcare Products", "health care facilities": "Hospitals/Healthcare Facilities",
+    "health care services": "Healthcare Support Services", "health care supplies": "Healthcare Products",
+    "health care technology": "Heathcare Information and Technology", "life sciences tools & services": "Healthcare Products",
+    "managed health care": "Healthcare Support Services", "pharmaceuticals": "Drugs (Pharmaceutical)",
+    "aerospace & defense": "Aerospace/Defense", "agricultural & farm machinery": "Machinery",
+    "air freight & logistics": "Transportation", "building products": "Building Materials",
+    "cargo ground transportation": "Trucking", "construction & engineering": "Engineering/Construction",
+    "construction machinery & heavy transportation equipment": "Machinery",
+    "data processing & outsourced services": "Business & Consumer Services",
+    "diversified support services": "Business & Consumer Services", "electrical components & equipment": "Electrical Equipment",
+    "environmental & facilities services": "Environmental & Waste Services", "heavy electrical equipment": "Electrical Equipment",
+    "human resource & employment services": "Business & Consumer Services", "industrial conglomerates": "Diversified",
+    "industrial machinery & supplies & components": "Machinery", "passenger airlines": "Air Transport",
+    "passenger ground transportation": "Transportation", "rail transportation": "Transportation (Railroads)",
+    "research & consulting services": "Business & Consumer Services", "trading companies & distributors": "Retail (Distributors)",
+    "application software": "Software (System & Application)", "communications equipment": "Telecom. Equipment",
+    "electronic components": "Electronics (General)", "electronic equipment & instruments": "Electronics (General)",
+    "electronic manufacturing services": "Electronics (General)", "it consulting & other services": "Computer Services",
+    "internet services & infrastructure": "Software (Internet)", "semiconductor materials & equipment": "Semiconductor Equip",
+    "semiconductors": "Semiconductor", "systems software": "Software (System & Application)",
+    "technology distributors": "Retail (Distributors)", "technology hardware, storage & peripherals": "Computers/Peripherals",
+    "commodity chemicals": "Chemical (Basic)", "construction materials": "Construction Supplies", "copper": "Metals & Mining",
+    "diversified metals & mining": "Metals & Mining", "fertilizers & agricultural chemicals": "Chemical (Basic)",
+    "gold": "Precious Metals", "industrial gases": "Chemical (Diversified)",
+    "metal, glass & plastic containers": "Packaging & Container",
+    "paper & plastic packaging products & materials": "Packaging & Container", "paper products": "Paper/Forest Products",
+    "specialty chemicals": "Chemical (Specialty)", "steel": "Steel",
+    "real estate services": "Real Estate (Operations & Services)",
+    "electric utilities": "Utility (General)", "gas utilities": "Utility (General)", "multi-utilities": "Utility (General)",
+    "independent power producers & energy traders": "Power", "renewable electricity": "Green & Renewable Energy",
+    "water utilities": "Utility (Water)",
+}
+
+
 def map_industry(yahoo_industry: str | None, sector: str | None = None) -> str:
-    text = (yahoo_industry or "").lower()
+    text = (yahoo_industry or "").lower().strip()
+    if text in GICS_SUB:
+        return GICS_SUB[text]
+    if text.endswith("reits"):
+        return "R.E.I.T."
     for pattern, name in INDUSTRY_RULES:
         if re.search(pattern, text):
             return name
