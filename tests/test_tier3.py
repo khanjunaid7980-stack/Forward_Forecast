@@ -325,7 +325,7 @@ def test_make_fetch_prefers_edgar_and_falls_back_to_yahoo(monkeypatch):
         return {"source": "edgar", "t": t}
 
     monkeypatch.setattr(edgar, "fetch_us", fake_us)
-    monkeypatch.setattr(e, "fetch_data", lambda t: (calls.append(("yahoo", t)), {"source": "yahoo", "t": t})[1])
+    monkeypatch.setattr(e, "fetch_data", lambda t, **_: (calls.append(("yahoo", t)), {"source": "yahoo", "t": t})[1])
     monkeypatch.setattr(edgar, "fetch_facts", lambda cik: (_ for _ in ()).throw(RuntimeError("offline")))
     f = sc.make_fetch(uni, "auto", log=lambda *_: None)
     assert f("AAA")["source"] == "edgar"
@@ -375,6 +375,51 @@ def test_a_new_holding_company_inherits_the_old_registrants_history(monkeypatch)
 
 def test_make_fetch_lets_a_bank_reach_the_router_instead_of_retrying_on_yahoo(monkeypatch):
     uni = pd.DataFrame({"ticker": ["JPM"], "name": "", "group": "", "cik": ["19617"]})
-    monkeypatch.setattr(e, "fetch_data", lambda t: pytest.fail("Yahoo must not be tried for a bank"))
+    monkeypatch.setattr(e, "fetch_data", lambda t, **_: pytest.fail("Yahoo must not be tried for a bank"))
     with pytest.raises(e.FinancialCompanyError):
         sc.make_fetch(uni, "auto", log=lambda *_: None)("JPM")
+
+
+# ── the app falls back on SEC filings when Yahoo's company record is refused ──
+
+def test_fetch_data_falls_back_to_sec_filings_for_a_us_large_cap(monkeypatch):
+    def refused(t):
+        raise ValueError(f"No data found for '{t}'. Check the symbol.")
+
+    monkeypatch.setattr(e, "_fetch_data_inner", refused)
+    monkeypatch.setattr(edgar, "fetch_us", lambda t, cik: {"source": "edgar", "ticker": t, "cik": cik, "warnings": []})
+    d = e.fetch_data("nke")
+    assert d["source"] == "edgar" and d["cik"] == edgar.cik_of("NKE") and "SEC filings" in d["warnings"][0]
+    with pytest.raises(ValueError, match="No data found"):
+        e.fetch_data("RELIANCE.NS")                    # not an S&P 500 name: the original error stands
+    with pytest.raises(ValueError, match="No data found"):
+        e.fetch_data("NKE", fallback=False)            # Yahoo only, when asked
+
+
+def test_a_failing_fallback_reports_the_original_yahoo_error(monkeypatch):
+    monkeypatch.setattr(e, "_fetch_data_inner", lambda t: (_ for _ in ()).throw(ValueError("No data found for 'KO'.")))
+    monkeypatch.setattr(edgar, "fetch_us", lambda t, cik: (_ for _ in ()).throw(RuntimeError("sec down")))
+    with pytest.raises(ValueError, match="No data found"):
+        e.fetch_data("KO")
+
+
+def test_a_bank_in_fallback_surfaces_as_a_financial_company(monkeypatch):
+    monkeypatch.setattr(e, "_fetch_data_inner", lambda t: (_ for _ in ()).throw(ValueError("No data found")))
+    with pytest.raises(e.FinancialCompanyError):
+        e.fetch_data("JPM")
+
+
+def test_us_bank_inputs_from_filings_feed_the_pb_roe_lens(tmp_path, monkeypatch):
+    import financials as fin
+    yrs = range(2020, 2025)
+    rows = dict(ni={y: 10.0 + y - 2020 for y in yrs}, equity={y: 100.0 for y in yrs}, dil={y: 1e6 for y in yrs},
+                assets={y: 1000.0 for y in yrs})
+    f = company(rows, "Bank Co")
+    monkeypatch.setattr(pricedata, "live_inputs", lambda t: dict(
+        price=50.0, beta=1.0, splits=pd.Series(dtype=float), asof=pd.Timestamp("2025-06-02")))
+    monkeypatch.setattr(e, "_risk_free", lambda: (0.04, "10Y UST (live)"))
+    d = edgar.fetch_financial_us("BNK", 19617, facts=f)
+    assert d["mkt_cap"] == pytest.approx(50 * 1e6) and d["book"] == 100.0 and d["pb"] == pytest.approx(d["mkt_cap"] / d["book"])
+    assert len(d["roe_years"]) >= 4 and d["roe_years"][-1] == pytest.approx(0.14)
+    r = fin.compute_financial(d)
+    assert r["grade"] in ("A", "B", "ROUTE") and np.isfinite(r["ke"])

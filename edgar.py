@@ -574,6 +574,21 @@ def _gics() -> pd.DataFrame:
     return pd.read_csv(path).drop_duplicates("CIK").set_index("CIK")
 
 
+def cik_of(ticker: str) -> int | None:
+    """SEC identifier for an S&P 500 ticker (Yahoo style, so BRK-B), else None."""
+    g = _gics_by_symbol()
+    return g.get(str(ticker).upper().replace(".", "-"))
+
+
+@lru_cache(maxsize=1)
+def _gics_by_symbol() -> dict:
+    path = Path(__file__).parent / "data" / "universe" / "sp500.csv"
+    if not path.exists():
+        return {}
+    sp = pd.read_csv(path)
+    return {str(a).replace(".", "-").upper(): int(b) for a, b in sp[["Symbol", "CIK"]].values}
+
+
 def gics_meta(cik: int) -> tuple[str, str]:
     """(Yahoo-style sector, GICS sub-industry) for an S&P 500 member, else ('N/A', 'N/A')."""
     g = _gics()
@@ -627,6 +642,37 @@ def fetch_us(ticker: str, cik: int, *, facts: "Facts | None" = None) -> dict:
     import quality
     d["quality"] = quality.quality(v)
     return d
+
+
+def fetch_financial_us(ticker: str, cik: int, *, facts: "Facts | None" = None) -> dict:
+    """Inputs for the P/B vs ROE lens (financials.compute_financial) from SEC filings and Yahoo prices."""
+    import pricedata
+    facts = facts or fetch_facts(cik)
+    px = pricedata.live_inputs(ticker)
+    v = facts.view(px["asof"])
+    sh, sh_end = v.shares()
+    if not np.isfinite(sh):
+        raise ValueError(f"No share count on EDGAR for {ticker}.")
+    mkt_cap = px["price"] * sh * pricedata.split_factor(px["splits"], sh_end)
+    bal_end = v.balance_end()
+    eq_s = v.annual("ni")
+    equity = v.instant("equity", bal_end) if bal_end is not None else np.nan
+    roe = []
+    for end, ni in eq_s.tail(6).items():
+        eq = v.instant("equity", end, tol_days=14)
+        if np.isfinite(eq) and eq > 0:
+            roe.append(float(ni / eq))
+    usd_rf, usd_src = engine._risk_free()
+    rates = priors.rate_inputs("USD", "United States", usd_rf)
+    sector, sub = gics_meta(cik)
+    ind = priors.industry_prior(sub, sector if sector != "N/A" else "Financial Services")
+    return dict(
+        ticker=ticker, company=facts.name or ticker, sector=sector, industry=sub, currency="USD", country="United States",
+        price=px["price"], mkt_cap=mkt_cap, book=equity,
+        pb=mkt_cap / equity if np.isfinite(equity) and equity > 0 else np.nan, roe_years=roe,
+        beta=px["beta"] if np.isfinite(px["beta"]) else 1.0, rf=rates["rf"], rf_src=rates["rf_src"] or usd_src,
+        erp=rates["erp"], erp_src=rates["erp_src"], beta_unlev_prior=ind.get("beta_unlevered", np.nan),
+        prior_industry=ind.get("industry", ""), prior_flags=rates["flags"], source="edgar")
 
 
 # ── bulk download and CLI ─────────────────────────────────────────────────────

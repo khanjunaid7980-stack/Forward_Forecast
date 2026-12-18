@@ -79,12 +79,8 @@ def load_universe(path) -> pd.DataFrame:
         if col not in df.columns:
             df[col] = ""
     # US names that are in the S&P 500 get their SEC identifier automatically.
-    sp = edgar._gics()
-    if len(sp):
-        by_symbol = {str(sym).replace(".", "-").upper(): str(int(cik)) for sym, cik in
-                     pd.read_csv(Path(edgar.__file__).parent / "data" / "universe" / "sp500.csv")[["Symbol", "CIK"]].values}
-        fill = df["cik"].eq("") & df["ticker"].map(market_of).eq("US")
-        df.loc[fill, "cik"] = df.loc[fill, "ticker"].map(by_symbol).fillna("")
+    fill = df["cik"].eq("") & df["ticker"].map(market_of).eq("US")
+    df.loc[fill, "cik"] = df.loc[fill, "ticker"].map(lambda t: str(edgar.cik_of(t) or ""))
     return df[["ticker", "name", "group", "cik"]]
 
 
@@ -186,7 +182,7 @@ def make_fetch(universe: pd.DataFrame, source: str = "auto", log=print):
                 if source == "edgar":
                     raise
                 log(f"  {ticker}: EDGAR path failed ({type(ex).__name__}: {str(ex)[:80]}); trying Yahoo")
-        d = e.fetch_data(ticker)
+        d = e.fetch_data(ticker, fallback=False)   # "yahoo" and the non-US route really mean Yahoo
         if cik:
             try:
                 d["quality"] = qual.quality(edgar.fetch_facts(cik).view())
@@ -347,9 +343,7 @@ def main(argv=None) -> int:
     as_of = datetime.now(timezone.utc).date().isoformat()
     if args.tickers:                       # ad-hoc tickers: look up SEC identifiers like a file would
         fill = uni["ticker"].map(market_of).eq("US")
-        sp = pd.read_csv(Path(edgar.__file__).parent / "data" / "universe" / "sp500.csv")
-        by_symbol = {str(a).replace(".", "-").upper(): str(int(b)) for a, b in sp[["Symbol", "CIK"]].values}
-        uni.loc[fill, "cik"] = uni.loc[fill, "ticker"].map(by_symbol).fillna("")
+        uni.loc[fill, "cik"] = uni.loc[fill, "ticker"].map(lambda t: str(edgar.cik_of(t) or ""))
     df = run_screen(uni, fetch=make_fetch(uni, args.source), horizon=args.horizon,
                     margin_basis=args.margin_basis, sleep=args.sleep, previous=previous, as_of=as_of,
                     confirm=make_confirm() if args.confirm else None)

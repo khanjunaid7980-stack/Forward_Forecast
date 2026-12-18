@@ -16,7 +16,7 @@ def clean(**over):
 
 
 def fake_fetch(table):
-    def fetch(ticker):
+    def fetch(ticker, **_):
         item = table[ticker]
         if isinstance(item, Exception):
             raise item
