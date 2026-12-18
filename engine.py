@@ -1,397 +1,746 @@
 """
 Reverse DCF / Expectations Investing engine.
-fetch_data()    — one network call, cacheable by Streamlit
-compute_model() — pure math, re-runs instantly on param changes
+
+fetch_data()    : network layer (Yahoo Finance via yfinance). Cache it in the UI.
+compute_model() : pure math. Re-runs instantly when assumptions change.
+
+Conventions
+- Every money value is converted into the stock's trading currency.
+- Lease liabilities are excluded from debt: operating income is already
+  stated after lease expense, so counting leases as debt would double-count.
+- Reinvestment = (capex - D&A) + increase in working capital + acquisitions.
+  Sales-to-capital (S2C) = change in revenue / reinvestment.
 """
-import warnings
-warnings.filterwarnings("ignore")
+from __future__ import annotations
 
 import time
+from dataclasses import dataclass, replace
+
 import numpy as np
+import pandas as pd
 import yfinance as yf
-import requests_cache
 from scipy.optimize import brentq
 
-# ── HTTP-level cache ──────────────────────────────────────────────────────────
-# Shared across all yf.Ticker calls in this process.
-# Memory backend avoids filesystem permission issues on Streamlit Cloud.
-# expire_after=1800 means Yahoo is only contacted once per ticker per 30 min.
-_YF_SESSION = requests_cache.CachedSession(
-    backend="memory",
-    expire_after=1800,
-    stale_if_error=True,   # serve stale data rather than a 429 error
-)
+DEFAULT_S2C = 1.5
+DEFAULT_RF = 0.0425
+DEFAULT_ERP = 0.05
+DEFAULT_TAX = 0.21
+KD_SPREAD = 0.015            # fallback pre-tax cost of debt = rf + spread
+G_MIN, G_MAX = -0.30, 1.50   # solver search range for implied growth
+WACC_FLOOR, WACC_CAP = 0.04, 0.25
+S2C_MIN, S2C_MAX = 0.5, 5.0  # clip range for the historical sales-to-capital estimate
+M_MIN, M_MAX = 0.005, 0.90   # search range when solving for the margin the price implies
+ANCHOR_MAX = 0.20            # cap on the plausible-growth anchor used by the margin solve
+
+# FCFF DCF is not meaningful where debt is raw material rather than financing.
+UNSUPPORTED_INDUSTRIES = ("Banks", "Insurance", "Mortgage Finance", "Capital Markets")
+
+# Yahoo quotes some listings in minor units (pence, cents).
+MINOR_UNITS = {"GBp": ("GBP", 0.01), "GBX": ("GBP", 0.01), "ZAc": ("ZAR", 0.01), "ILA": ("ILS", 0.01)}
+
+REV = ("Total Revenue", "Operating Revenue")
+EBIT = ("Operating Income", "Total Operating Income As Reported")
+
+
+class UnsupportedCompanyError(ValueError):
+    """Raised when the reverse DCF framework does not fit the company."""
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
-def _safe(val, default=np.nan):
+def _safe(val, default=np.nan) -> float:
     try:
         v = float(val)
-        return default if (np.isnan(v) or np.isinf(v)) else v
-    except Exception:
+    except (TypeError, ValueError):
         return default
+    return v if np.isfinite(v) else default
 
 
-def _ttm_sum(series, n=4):
-    arr = series.dropna()
-    return float(arr.iloc[-min(n, len(arr)):].sum()) if len(arr) else np.nan
+def _row(df, *labels):
+    """Exact, case-insensitive row match tried in the order given.
+
+    Returns a numeric Series sorted oldest -> newest, or None. Exact matching
+    matters: a substring search for "EBIT" would return "Normalized EBITDA".
+    """
+    if df is None or getattr(df, "empty", True):
+        return None
+    lookup = {str(i).strip().lower(): i for i in df.index}
+    for lbl in labels:
+        key = lookup.get(lbl.lower())
+        if key is None:
+            continue
+        s = df.loc[key]
+        if isinstance(s, pd.DataFrame):
+            s = s.iloc[0]
+        s = pd.to_numeric(s, errors="coerce")
+        s.index = pd.to_datetime(s.index, errors="coerce")
+        return s[s.index.notna()].sort_index()
+    return None
 
 
-def _cagr(end, start, years):
+def _last(series, default=np.nan) -> float:
+    if series is None:
+        return default
+    s = series.dropna()
+    return float(s.iloc[-1]) if len(s) else default
+
+
+def _ttm_sum(series) -> float:
+    """Sum of the 4 latest reported quarters, or NaN unless they are consecutive."""
+    if series is None:
+        return np.nan
+    s = series.dropna().sort_index()
+    if len(s) < 4:
+        return np.nan
+    last4 = s.iloc[-4:]
+    span = (last4.index[-1] - last4.index[0]).days   # 3 quarter-gaps ~ 273 days
+    if not 240 <= span <= 310:
+        return np.nan
+    return float(last4.sum())
+
+
+def _cagr(end, start, years) -> float:
     if years <= 0 or start <= 0 or end <= 0:
         return np.nan
     return (end / start) ** (1 / years) - 1
 
 
-def _row(df, *labels):
-    if df is None:
+def _get(tk, attr):
+    try:
+        df = getattr(tk, attr)
+        return df if isinstance(df, pd.DataFrame) and not df.empty else None
+    except Exception:
         return None
-    for lbl in labels:
-        for idx in df.index:
-            if lbl.lower() in str(idx).lower():
-                return df.loc[idx]
-    return None
+
+
+def _last_close(symbol: str) -> float:
+    try:
+        hist = yf.Ticker(symbol).history(period="5d")
+        return _safe(hist["Close"].dropna().iloc[-1])
+    except Exception:
+        return np.nan
 
 
 # ── data layer ────────────────────────────────────────────────────────────────
 
 def _is_rate_limit(exc: Exception) -> bool:
+    if type(exc).__name__ == "YFRateLimitError":
+        return True
     s = str(exc).lower()
-    return any(x in s for x in ["too many requests", "rate limit", "429", "rateerror"])
+    return any(x in s for x in ("too many requests", "rate limit", "429"))
 
 
 def fetch_data(ticker: str) -> dict:
-    """Fetch with up to 3 retries on rate-limit errors (3 s / 6 s / 12 s backoff)."""
-    last_exc: Exception = RuntimeError("Unknown error")
+    """Fetch with up to 3 attempts on rate-limit errors (3 s / 6 s backoff)."""
+    ticker = ticker.upper().strip()
+    if not ticker:
+        raise ValueError("Enter a ticker symbol.")
     for attempt in range(3):
         try:
             return _fetch_data_inner(ticker)
         except Exception as exc:
-            last_exc = exc
             if _is_rate_limit(exc) and attempt < 2:
                 time.sleep(3 * 2 ** attempt)
                 continue
             raise
-    raise last_exc
+    raise RuntimeError("unreachable")
+
+
+def _fx_rate(from_ccy: str, to_ccy: str) -> float:
+    """Units of to_ccy per 1 unit of from_ccy."""
+    if from_ccy == to_ccy:
+        return 1.0
+    rate = _last_close(f"{from_ccy}{to_ccy}=X")
+    if np.isnan(rate) or rate <= 0:
+        raise ValueError(f"Financials are reported in {from_ccy} but the stock trades in "
+                         f"{to_ccy}, and no {from_ccy}/{to_ccy} exchange rate was available.")
+    return rate
+
+
+def _risk_free() -> tuple[float, str]:
+    tnx = _last_close("^TNX")   # 10Y US Treasury yield, quoted in percent
+    if np.isfinite(tnx) and 0 < tnx < 20:
+        return tnx / 100, "10Y UST (live)"
+    return DEFAULT_RF, "default"
+
+
+def _period_values(inc_q, inc_a) -> tuple[dict, str]:
+    """Revenue, EBIT, tax and pretax income on one consistent basis: TTM, else last FY."""
+    rows = {"rev": REV, "ebit": EBIT, "tax": ("Tax Provision",), "pretax": ("Pretax Income",)}
+    ttm = {k: _ttm_sum(_row(inc_q, *lbl)) for k, lbl in rows.items()}
+    if np.isfinite(ttm["rev"]) and np.isfinite(ttm["ebit"]):
+        end = _row(inc_q, *REV).dropna().index[-1]
+        return ttm, f"TTM to {end:%b %Y}"
+    fy = {k: _last(_row(inc_a, *lbl)) for k, lbl in rows.items()}
+    rev_a = _row(inc_a, *REV)
+    if rev_a is not None and rev_a.notna().any():
+        return fy, f"FY to {rev_a.dropna().index[-1]:%b %Y}"
+    return fy, "N/A"
+
+
+def _compute_s2c(inc_a, cf_a) -> tuple[float, str]:
+    """Aggregate sales-to-capital over up to 3 recent fiscal years, aligned by date."""
+    rev = _row(inc_a, *REV)
+    capex = _row(cf_a, "Capital Expenditure")
+    if rev is None or capex is None:
+        return DEFAULT_S2C, "default (no capex data)"
+    parts = {
+        "rev": rev, "capex": capex,
+        "da": _row(cf_a, "Depreciation And Amortization", "Depreciation Amortization Depletion"),
+        "nwc": _row(cf_a, "Change In Working Capital"),
+        "acq": _row(cf_a, "Net Business Purchase And Sale", "Purchase Of Business"),
+    }
+    df = pd.concat({k: v for k, v in parts.items() if v is not None}, axis=1)
+    df = df.reindex(columns=list(parts)).sort_index().dropna(subset=["rev", "capex"])
+    df[["da", "nwc", "acq"]] = df[["da", "nwc", "acq"]].fillna(0.0)
+    if len(df) < 2:
+        return DEFAULT_S2C, "default (too few years)"
+
+    d_rev = df["rev"].diff().iloc[1:].tail(3)
+    # Cash-flow signs: capex, NWC build-up and acquisitions are negative outflows.
+    reinvest = (df["capex"].abs() - df["da"].abs() - df["nwc"] - df["acq"]).loc[d_rev.index]
+    total_drev, total_re = float(d_rev.sum()), float(reinvest.sum())
+    if total_drev <= 0 or total_re <= 0:
+        return DEFAULT_S2C, "default (revenue or reinvestment not positive)"
+    return float(np.clip(total_drev / total_re, S2C_MIN, S2C_MAX)), f"historical ({len(d_rev)}-yr aggregate)"
+
+
+def _historical_growth(inc_a) -> tuple[float, float, int]:
+    """Latest fiscal-year growth and the longest available CAGR (years from dates)."""
+    rev = _row(inc_a, *REV)
+    if rev is None:
+        return np.nan, np.nan, 0
+    rev = rev.dropna()
+    rev = rev[rev > 0]
+    if len(rev) < 2:
+        return np.nan, np.nan, 0
+    g1 = float(rev.iloc[-1] / rev.iloc[-2] - 1)
+    years = int(round((rev.index[-1] - rev.index[0]).days / 365.25))
+    g_long = _cagr(float(rev.iloc[-1]), float(rev.iloc[0]), years) if years >= 2 else np.nan
+    return g1, g_long, years
+
+
+def _normalised_margin(inc_a) -> tuple[float, int]:
+    """Median annual EBIT margin over the available fiscal years (needs at least 3)."""
+    rev, ebit = _row(inc_a, *REV), _row(inc_a, *EBIT)
+    if rev is None or ebit is None:
+        return np.nan, 0
+    df = pd.concat({"rev": rev, "ebit": ebit}, axis=1).dropna()
+    df = df[df["rev"] > 0]
+    if len(df) < 3:
+        return np.nan, len(df)
+    return float((df["ebit"] / df["rev"]).median()), len(df)
+
+
+def _analyst_growth(tk) -> float:
+    """Consensus revenue growth for next fiscal year (Yahoo '+1y'), or NaN."""
+    try:
+        est = getattr(tk, "revenue_estimate", None)
+        if isinstance(est, pd.DataFrame) and "+1y" in est.index and "growth" in est.columns:
+            return _safe(est.loc["+1y", "growth"])
+    except Exception:
+        pass
+    return np.nan
+
+
+def _fast_info_value(tk, *keys) -> float:
+    """Read a number from yfinance fast_info, which still works when `info` lacks it."""
+    try:
+        fi = tk.fast_info
+    except Exception:
+        return np.nan
+    for key in keys:
+        try:
+            v = _safe(fi[key])
+        except Exception:
+            continue
+        if np.isfinite(v) and v > 0:
+            return v
+    return np.nan
 
 
 def _fetch_data_inner(ticker: str) -> dict:
-    tk   = yf.Ticker(ticker.upper().strip(), session=_YF_SESSION)
+    tk = yf.Ticker(ticker)
     info = tk.info or {}
+    if not info or len(info) < 5:
+        raise ValueError(f"No data found for '{ticker}'. Check the symbol.")
+    if info.get("quoteType") not in (None, "EQUITY"):
+        raise UnsupportedCompanyError(
+            f"{ticker} is a {info.get('quoteType')}, not a single company's stock.")
 
-    price  = _safe(info.get("currentPrice") or info.get("regularMarketPrice"))
-    shares = _safe(info.get("sharesOutstanding"))
-    debt   = _safe(info.get("totalDebt"), 0.0)
-    cash   = _safe(info.get("totalCash") or info.get("cash"), 0.0)
-    beta   = _safe(info.get("beta"), 1.0) if info.get("beta") is not None else 1.0
+    company = info.get("longName") or info.get("shortName") or ticker
+    sector = info.get("sector") or "N/A"
+    industry = info.get("industry") or "N/A"
+    if industry.startswith(UNSUPPORTED_INDUSTRIES):
+        raise UnsupportedCompanyError(
+            f"{company} is in {industry}. A free-cash-flow-to-firm DCF is not meaningful for "
+            "banks, insurers and brokers, because debt is their raw material rather than "
+            "financing. Use a P/B vs ROE or dividend discount framework instead.")
 
-    # ── market cap: prefer the direct field (avoids share-count mismatch) ──
-    mkt_cap = _safe(info.get("marketCap"))
-    if np.isnan(mkt_cap) and not (np.isnan(price) or np.isnan(shares)):
-        mkt_cap = price * shares
+    warn: list[str] = []
 
-    ev = mkt_cap + debt - cash if not np.isnan(mkt_cap) else np.nan
-
-    # ── TTM income statement ──────────────────────────────────────────────
-    try:
-        inc_q = tk.quarterly_income_stmt
-    except Exception:
-        inc_q = None
-
-    rev_q    = _row(inc_q, "Total Revenue", "Revenue")
-    ebit_q   = _row(inc_q, "EBIT", "Operating Income")
-    tax_q    = _row(inc_q, "Tax Provision", "Income Tax")
-    pretax_q = _row(inc_q, "Pretax Income", "Pre Tax Income")
-
-    ttm_rev    = _ttm_sum(rev_q)    if rev_q    is not None else np.nan
-    ttm_ebit   = _ttm_sum(ebit_q)   if ebit_q   is not None else np.nan
-    ttm_tax    = _ttm_sum(tax_q)    if tax_q    is not None else np.nan
-    ttm_pretax = _ttm_sum(pretax_q) if pretax_q is not None else np.nan
-
-    if ttm_pretax > 0 and ttm_tax > 0:
-        tax_rate = float(np.clip(ttm_tax / ttm_pretax, 0.01, 0.50))
+    # ── price, currency, market cap ──────────────────────────────────────
+    price = _safe(info.get("currentPrice") or info.get("regularMarketPrice"))
+    if np.isnan(price) or price <= 0:
+        raise ValueError(f"No current price available for {ticker}.")
+    price_ccy = info.get("currency") or "USD"
+    if price_ccy in MINOR_UNITS:
+        price_ccy, unit = MINOR_UNITS[price_ccy]
+        price *= unit
+        warn.append(f"Price quoted in minor units; converted to {price_ccy}.")
+        mkt_cap = price * _safe(info.get("sharesOutstanding"))
     else:
-        tax_rate = 0.21
+        mkt_cap = _safe(info.get("marketCap"))
+        if np.isnan(mkt_cap):
+            mkt_cap = price * _safe(info.get("sharesOutstanding"))
+        if np.isnan(mkt_cap) or mkt_cap <= 0:
+            # Yahoo omits marketCap and shares for some listings (e.g. NSE). fast_info has them.
+            mkt_cap = _fast_info_value(tk, "marketCap", "market_cap")
+            if np.isfinite(mkt_cap):
+                warn.append("Market cap taken from Yahoo fast_info because the main record lacked it.")
+    if np.isnan(mkt_cap) or mkt_cap <= 0:
+        raise ValueError(f"No market capitalisation available for {ticker}.")
+    # All share classes, implied by market cap. sharesOutstanding can cover one class only.
+    shares = mkt_cap / price
 
-    op_margin = (ttm_ebit / ttm_rev) if (ttm_rev > 0 and not np.isnan(ttm_ebit)) else np.nan
+    fin_ccy = info.get("financialCurrency") or price_ccy
+    fx = _fx_rate(fin_ccy, price_ccy)
+    if fx != 1.0:
+        warn.append(f"Financials reported in {fin_ccy}; converted to {price_ccy} at {fx:.4f}.")
 
-    # ── cash flow / BS for S2C ────────────────────────────────────────────
-    try:
-        cf_q = tk.quarterly_cashflow
-        bs_q = tk.quarterly_balance_sheet
-    except Exception:
-        cf_q = bs_q = None
+    # ── statements ───────────────────────────────────────────────────────
+    inc_q = _get(tk, "quarterly_income_stmt")
+    inc_a = _get(tk, "income_stmt")
+    cf_a = _get(tk, "cashflow")
+    bs_q = _get(tk, "quarterly_balance_sheet")
 
-    s2c = _compute_s2c(tk)
+    pv, basis = _period_values(inc_q, inc_a)
+    base_rev, base_ebit = pv["rev"] * fx, pv["ebit"] * fx
+    if not (np.isfinite(base_rev) and base_rev > 0):
+        raise ValueError(f"No revenue data available for {ticker}.")
+    if not np.isfinite(base_ebit):
+        raise ValueError(f"No operating income data available for {ticker}.")
+    if basis.startswith("FY"):
+        warn.append("Quarterly data incomplete; using the last fiscal year instead of TTM.")
 
-    # ── supplemental metrics ──────────────────────────────────────────────
-    pe_fwd      = _safe(info.get("forwardPE"))
-    pe_trail    = _safe(info.get("trailingPE"))
-    gross_marg  = _safe(info.get("grossMargins"))
-    net_marg    = _safe(info.get("profitMargins"))
-    fcf         = _safe(info.get("freeCashflow"))
-    fcf_yield   = fcf / mkt_cap if (not np.isnan(fcf) and not np.isnan(mkt_cap) and mkt_cap > 0) else np.nan
-    rev_growth  = _safe(info.get("revenueGrowth"))
-    ev_ebitda   = _safe(info.get("enterpriseToEbitda"))
-    analyst_tgt = _safe(info.get("targetMeanPrice"))
-    analyst_lo  = _safe(info.get("targetLowPrice"))
-    analyst_hi  = _safe(info.get("targetHighPrice"))
-    analyst_n   = info.get("numberOfAnalystOpinions")
-    roe         = _safe(info.get("returnOnEquity"))
-    roic        = _safe(info.get("returnOnAssets"))      # proxy
-    peg         = _safe(info.get("pegRatio"))
-    ps_ratio    = _safe(info.get("priceToSalesTrailing12Months"))
+    if pv["pretax"] > 0 and pv["tax"] > 0:
+        tax_rate = float(np.clip(pv["tax"] / pv["pretax"], 0.05, 0.40))
+    else:
+        tax_rate = DEFAULT_TAX
 
-    rev3, rev5 = _historical_cagrs(tk)
+    # ── balance sheet / EV bridge ────────────────────────────────────────
+    total_debt = _safe(info.get("totalDebt"))
+    if np.isnan(total_debt):
+        total_debt = _last(_row(bs_q, "Total Debt"), 0.0)
+    leases = _last(_row(bs_q, "Capital Lease Obligations"))
+    if np.isnan(leases):
+        leases = (_last(_row(bs_q, "Long Term Capital Lease Obligation"), 0.0)
+                  + _last(_row(bs_q, "Current Capital Lease Obligation"), 0.0))
+    leases = min(leases, total_debt)
+    debt = (total_debt - leases) * fx
+    leases *= fx
+    minority = _last(_row(bs_q, "Minority Interest"), 0.0) * fx
+    preferred = _last(_row(bs_q, "Preferred Stock"), 0.0) * fx
+    cash = _safe(info.get("totalCash"))
+    if np.isnan(cash):
+        cash = _last(_row(bs_q, "Cash Cash Equivalents And Short Term Investments"), 0.0)
+    cash *= fx
+
+    net_claims = debt + minority + preferred - cash
+    ev = mkt_cap + net_claims
+
+    # ── cost of capital inputs ───────────────────────────────────────────
+    rf, rf_src = _risk_free()
+    beta = _safe(info.get("beta"), 1.0)
+    interest = abs(_last(_row(inc_a, "Interest Expense", "Interest Expense Non Operating")))
+    kd_pre = float(np.clip(interest * fx / debt, 0.02, 0.12)) if (np.isfinite(interest) and debt > 0) else np.nan
+
+    s2c, s2c_src = _compute_s2c(inc_a, cf_a)
+    g1, g_long, long_years = _historical_growth(inc_a)
+
+    fcf = _safe(info.get("freeCashflow")) * fx
+    margin_norm, margin_norm_years = _normalised_margin(inc_a)
 
     return dict(
-        ticker=ticker.upper(),
-        company=info.get("longName", ticker.upper()),
-        sector=info.get("sector", "N/A"),
-        industry=info.get("industry", "N/A"),
-        # valuation
-        price=price, shares=shares, mkt_cap=mkt_cap,
-        total_debt=debt, cash=cash, ev=ev,
+        ticker=ticker, company=company, sector=sector, industry=industry,
+        currency=price_ccy, fin_currency=fin_ccy, fx=fx,
+        # market values
+        price=price, shares=shares, mkt_cap=mkt_cap, ev=ev,
+        debt=debt, leases=leases, minority=minority, preferred=preferred,
+        cash=cash, net_claims=net_claims,
         # fundamentals
-        ttm_rev=ttm_rev, ttm_ebit=ttm_ebit,
-        op_margin=op_margin, tax_rate=tax_rate,
-        gross_margin=gross_marg, net_margin=net_marg,
-        # model input
-        beta=beta, s2c=s2c,
+        basis=basis, base_rev=base_rev, base_ebit=base_ebit,
+        op_margin=base_ebit / base_rev, tax_rate=tax_rate,
+        margin_norm=margin_norm, margin_norm_years=margin_norm_years,
+        gross_margin=_safe(info.get("grossMargins")),
+        # model inputs
+        beta=beta, rf=rf, rf_src=rf_src, kd_pre=kd_pre, s2c=s2c, s2c_src=s2c_src,
         # market metrics
-        pe_fwd=pe_fwd, pe_trail=pe_trail,
-        ev_ebitda=ev_ebitda, ps_ratio=ps_ratio, peg=peg,
-        fcf=fcf, fcf_yield=fcf_yield,
-        rev_growth=rev_growth, roe=roe, roic=roic,
-        analyst_tgt=analyst_tgt, analyst_lo=analyst_lo,
-        analyst_hi=analyst_hi, analyst_n=analyst_n,
+        pe_fwd=_safe(info.get("forwardPE")), pe_trail=_safe(info.get("trailingPE")),
+        ev_ebitda=_safe(info.get("enterpriseToEbitda")),
+        fcf=fcf, fcf_yield=fcf / mkt_cap if np.isfinite(fcf) else np.nan,
+        rev_growth_q=_safe(info.get("revenueGrowth")),
+        analyst_tgt=_safe(info.get("targetMeanPrice")),
+        analyst_lo=_safe(info.get("targetLowPrice")),
+        analyst_hi=_safe(info.get("targetHighPrice")),
+        analyst_n=info.get("numberOfAnalystOpinions"),
         # history
-        rev3=rev3, rev5=rev5,
+        g1=g1, g_long=g_long, long_years=long_years, g_est=_analyst_growth(tk),
+        warnings=warn,
     )
-
-
-def _compute_s2c(tk) -> float:
-    try:
-        inc_a   = tk.income_stmt
-        cf_a    = tk.cashflow
-        rev_a   = _row(inc_a, "Total Revenue", "Revenue")
-        capex_a = _row(cf_a, "Capital Expenditure", "Purchase Of PPE")
-        depr_a  = _row(cf_a, "Depreciation")
-
-        if rev_a is None or capex_a is None:
-            return 1.5
-
-        rev_a   = rev_a.dropna().sort_index()
-        capex_a = capex_a.dropna().sort_index()
-        depr_a  = depr_a.dropna().sort_index() if depr_a is not None else None
-
-        years = min(len(rev_a) - 1, len(capex_a), 3)
-        if years < 1:
-            return 1.5
-
-        vals = []
-        for i in range(1, years + 1):
-            d_rev   = float(rev_a.iloc[-i])  - float(rev_a.iloc[-i - 1])
-            capex_i = abs(float(capex_a.iloc[-i]))
-            depr_i  = abs(float(depr_a.iloc[-i])) if depr_a is not None else 0
-            reinvest = capex_i - depr_i
-            if reinvest > 0 and d_rev > 0:
-                vals.append(d_rev / reinvest)
-
-        return float(np.clip(np.median(vals), 0.5, 5.0)) if vals else 1.5
-    except Exception:
-        return 1.5
-
-
-def _historical_cagrs(tk):
-    try:
-        inc_a = tk.income_stmt
-        rev_a = _row(inc_a, "Total Revenue", "Revenue")
-        if rev_a is None:
-            return None, None
-        rev_a = rev_a.dropna().sort_index()
-        n = len(rev_a)
-        def pair(yrs):
-            return (float(rev_a.iloc[-1]), float(rev_a.iloc[-1 - yrs]), yrs) if n > yrs else None
-        return pair(3), pair(5)
-    except Exception:
-        return None, None
 
 
 # ── WACC ─────────────────────────────────────────────────────────────────────
 
-def compute_wacc(data: dict) -> float:
-    rf, erp, kd_pre = 0.04, 0.05, 0.05
-    ke      = rf + max(data["beta"], 0.5) * erp
-    kd      = kd_pre * (1 - data["tax_rate"])
-    cap     = _safe(data["mkt_cap"], 1.0)
-    debt    = _safe(data["total_debt"], 0.0)
-    total   = cap + debt
-    if total <= 0:
-        return 0.09
-    return float(np.clip(ke * cap / total + kd * debt / total, 0.05, 0.20))
+def compute_wacc(data: dict, erp: float = DEFAULT_ERP) -> tuple[float, dict]:
+    rf = data["rf"]
+    beta = max(data["beta"], 0.5)
+    ke = rf + beta * erp
+    kd_pre = data["kd_pre"] if np.isfinite(data.get("kd_pre", np.nan)) else rf + KD_SPREAD
+    kd = kd_pre * (1 - data["tax_rate"])
+    e, d = data["mkt_cap"], max(data["debt"] + data["preferred"], 0.0)
+    wacc = float(np.clip((ke * e + kd * d) / (e + d), 0.05, 0.20))
+    return wacc, dict(rf=rf, erp=erp, beta=beta, ke=ke, kd_pre=kd_pre, we=e / (e + d))
 
 
 # ── DCF core ─────────────────────────────────────────────────────────────────
 
-def dcf_value(g, data: dict, wacc: float,
-              op_margin_override=None, gn=0.025, horizon=7) -> float:
-    rev0   = data["ttm_rev"]
-    margin = op_margin_override if op_margin_override is not None else data["op_margin"]
-    tax    = data["tax_rate"]
-    s2c    = data["s2c"]
-    gn     = min(gn, wacc - 0.005)
+@dataclass(frozen=True)
+class Assumptions:
+    wacc: float
+    margin: float
+    gn: float = 0.025
+    horizon: int = 7
+    tv_method: str = "perpetuity"   # "perpetuity": RONIC = WACC (Rappaport/Mauboussin)
+    mid_year: bool = True           # "growing":    RONIC = S2C-implied incremental ROIC
 
-    pv, rev_prev = 0.0, rev0
-    for t in range(1, horizon + 1):
-        rev_t    = rev0 * (1 + g) ** t
-        nopat_t  = rev_t * margin * (1 - tax)
-        reinvest = (rev_t - rev_prev) / s2c if s2c > 0 else 0
-        pv      += (nopat_t - reinvest) / (1 + wacc) ** t
-        rev_prev = rev_t
-
-    nopat_T  = rev0 * (1 + g) ** horizon * margin * (1 - tax)
-    rr_T     = float(np.clip(gn / (s2c * (wacc - gn)), 0, 0.99)) if s2c * (wacc - gn) > 0 else 0
-    tv       = nopat_T * (1 - rr_T) * (1 + gn) / (wacc - gn)
-    pv      += tv / (1 + wacc) ** horizon
-    return pv
+    @property
+    def gn_eff(self) -> float:
+        return min(self.gn, self.wacc - 0.005)
 
 
-def solve_implied_growth(data: dict, wacc: float,
-                          op_margin_override=None, gn=0.025, horizon=7) -> float:
-    target = data["ev"]
-    d      = {**data}
-    if op_margin_override is not None:
-        d["op_margin"] = op_margin_override
-
-    def obj(g):
-        return dcf_value(g, d, wacc, gn=gn, horizon=horizon) - target
-
-    lo, hi = -0.30, 1.50
-    try:
-        f_lo, f_hi = obj(lo), obj(hi)
-        if f_lo * f_hi > 0:
-            return lo if f_lo > 0 else hi
-        return float(brentq(obj, lo, hi, xtol=1e-6, maxiter=500))
-    except Exception:
-        return np.nan
+def incremental_roic(data: dict, margin: float) -> float:
+    """After-tax return on each extra unit of capital: S2C x NOPAT margin."""
+    return data["s2c"] * margin * (1 - data["tax_rate"])
 
 
-# ── projections ───────────────────────────────────────────────────────────────
+def terminal_reinvestment_rate(data: dict, a: Assumptions) -> float:
+    """Share of terminal NOPAT reinvested to sustain growth gn: rr = gn / RONIC."""
+    ronic = a.wacc if a.tv_method == "perpetuity" else incremental_roic(data, a.margin)
+    if ronic <= 0:
+        return 1.0
+    return float(np.clip(a.gn_eff / ronic, 0.0, 1.0))
 
-def build_projections(g: float, data: dict, wacc: float, gn=0.025, horizon=7):
-    rev0, margin = data["ttm_rev"], data["op_margin"]
-    tax, s2c     = data["tax_rate"], data["s2c"]
-    gn           = min(gn, wacc - 0.005)
+
+def _dcf(g: float, data: dict, a: Assumptions, detail: bool = False):
+    rev0, tax, s2c = data["base_rev"], data["tax_rate"], data["s2c"]
+    w, m, horizon, gn = a.wacc, a.margin, a.horizon, a.gn_eff
+    shift = 0.5 if a.mid_year else 0.0
 
     rows, pv_sum, rev_prev = [], 0.0, rev0
     for t in range(1, horizon + 1):
-        rev_t    = rev0 * (1 + g) ** t
-        ebit_t   = rev_t * margin
-        nopat_t  = ebit_t * (1 - tax)
-        reinvest = (rev_t - rev_prev) / s2c if s2c > 0 else 0
-        fcff_t   = nopat_t - reinvest
-        pv_f     = fcff_t / (1 + wacc) ** t
-        pv_sum  += pv_f
-        rows.append(dict(Year=f"Y{t}", Revenue=rev_t, EBIT=ebit_t,
-                         NOPAT=nopat_t, Reinvestment=reinvest,
-                         FCFF=fcff_t, PV_FCFF=pv_f))
+        rev_t = rev0 * (1 + g) ** t
+        ebit_t = rev_t * m
+        nopat_t = ebit_t * (1 - tax)
+        reinvest = (rev_t - rev_prev) / s2c
+        fcff_t = nopat_t - reinvest
+        pv_f = fcff_t / (1 + w) ** (t - shift)
+        pv_sum += pv_f
+        if detail:
+            rows.append(dict(Year=f"Y{t}", Revenue=rev_t, EBIT=ebit_t, NOPAT=nopat_t,
+                             Reinvestment=reinvest, FCFF=fcff_t, PV_FCFF=pv_f))
         rev_prev = rev_t
 
-    nopat_T  = rev0 * (1 + g) ** horizon * margin * (1 - tax)
-    rr_T     = float(np.clip(gn / (s2c * (wacc - gn)), 0, 0.99)) if s2c * (wacc - gn) > 0 else 0
-    tv       = nopat_T * (1 - rr_T) * (1 + gn) / (wacc - gn)
-    pv_tv    = tv / (1 + wacc) ** horizon
-
-    rows.append(dict(Year="Terminal", Revenue=None, EBIT=None, NOPAT=None,
-                     Reinvestment=None, FCFF=tv, PV_FCFF=pv_tv))
-    return rows, pv_sum, pv_tv
-
-
-# ── sensitivities ─────────────────────────────────────────────────────────────
-
-def sensitivity_margin(data, wacc, base_margin, gn=0.025, horizon=7):
-    deltas = [-0.04, -0.02, 0.0, +0.02, +0.04]
-    labels = ["-400bps", "-200bps", "Base TTM", "+200bps", "+400bps"]
-    vals = []
-    for d in deltas:
-        m = base_margin + d
-        vals.append(np.nan if m <= 0
-                    else solve_implied_growth(data, wacc, op_margin_override=m, gn=gn, horizon=horizon))
-    return labels, vals
+    nopat_next = rev_prev * m * (1 - tax) * (1 + gn)
+    tv = nopat_next * (1 - terminal_reinvestment_rate(data, a)) / (w - gn)
+    pv_tv = tv / (1 + w) ** (horizon - shift)
+    if detail:
+        rows.append(dict(Year="Terminal", Revenue=None, EBIT=None, NOPAT=nopat_next,
+                         Reinvestment=None, FCFF=tv, PV_FCFF=pv_tv))
+        return rows, pv_sum, pv_tv
+    return pv_sum + pv_tv
 
 
-def sensitivity_wacc(data, base_wacc, gn=0.025, horizon=7):
-    deltas = [-0.02, -0.01, 0.0, +0.01, +0.02]
-    labels = ["-200bps", "-100bps", "Base", "+100bps", "+200bps"]
-    vals = [solve_implied_growth(data, float(np.clip(base_wacc + d, 0.04, 0.25)),
-                                  gn=gn, horizon=horizon)
-            for d in deltas]
-    return labels, vals
+def dcf_value(g: float, data: dict, a: Assumptions) -> float:
+    return _dcf(g, data, a)
 
 
-def sensitivity_2d(data, base_wacc, base_margin, gn=0.025, horizon=7):
-    """Returns (margin_labels, wacc_labels, matrix) where matrix[i][j] = implied CAGR %."""
-    m_deltas = [-0.04, -0.02, 0.0, +0.02, +0.04]
-    w_deltas = [-0.02, -0.01, 0.0, +0.01, +0.02]
-    m_labels = [f"{(base_margin+d)*100:.1f}%" for d in m_deltas]
-    w_labels = [f"{(base_wacc+d)*100:.1f}%" for d in w_deltas]
+def build_projections(g: float, data: dict, a: Assumptions):
+    return _dcf(g, data, a, detail=True)
 
-    matrix = []
-    for wd in w_deltas:
-        w   = float(np.clip(base_wacc + wd, 0.04, 0.25))
-        row = []
-        for md in m_deltas:
-            m = base_margin + md
-            g = (np.nan if m <= 0
-                 else solve_implied_growth(data, w, op_margin_override=m, gn=gn, horizon=horizon))
-            row.append(g * 100 if not np.isnan(g) else np.nan)
-        matrix.append(row)
-    return m_labels, w_labels, matrix
+
+_GRID = np.linspace(G_MIN, G_MAX, 37)
+
+
+def solve_implied_growth(data: dict, a: Assumptions) -> float:
+    """Revenue CAGR at which modelled EV equals market EV; NaN if none in range.
+
+    Scans a grid first, so a value-destroying case (EV falling as growth rises)
+    is still bracketed correctly instead of returning a range boundary.
+    """
+    if not np.isfinite(a.margin):
+        return np.nan
+    target = data["ev"]
+
+    def f(g):
+        return _dcf(g, data, a) - target
+
+    vals = [f(g) for g in _GRID]
+    for i in range(len(_GRID) - 1):
+        if vals[i] == 0:
+            return float(_GRID[i])
+        if vals[i] * vals[i + 1] < 0:
+            return float(brentq(f, _GRID[i], _GRID[i + 1], xtol=1e-7))
+    return np.nan
+
+
+def solve_failure_reason(data: dict, a: Assumptions) -> str:
+    lo, hi = _dcf(G_MIN, data, a), _dcf(G_MAX, data, a)
+    target = data["ev"]
+    if a.margin <= 0:
+        return ("Operating margin is zero or negative, so no growth rate justifies the price. "
+                "Set a steady-state target margin in the sidebar.")
+    if lo > target and hi > target:
+        return (f"Market EV is below the model's value even at {G_MIN:.0%} growth. "
+                "The market is pricing in shrinkage, margin collapse, or a higher discount rate.")
+    if lo < target and hi < target:
+        return (f"Market EV exceeds the model's value even at {G_MAX:.0%} growth. "
+                "The price implies a margin or capital efficiency the model is not assuming.")
+    return "The solver did not converge."
+
+
+def anchor_growth(data: dict) -> float:
+    """A plausible revenue growth to test the price against.
+
+    Mean of the long historical CAGR and next-year consensus growth, or last year's
+    growth when neither exists. Each input is clipped to [-10%, ANCHOR_MAX] and the
+    blend to [0, ANCHOR_MAX], so one hot or collapsing year cannot set an absurd
+    yardstick. NaN when no growth history is available.
+    """
+    vals = [v for v in (data.get("g_long"), data.get("g_est")) if v is not None and np.isfinite(v)]
+    if not vals and data.get("g1") is not None and np.isfinite(data["g1"]):
+        vals = [data["g1"]]
+    # Clip each input first so one bad Yahoo estimate (e.g. +80%) cannot drag the blend.
+    vals = [float(np.clip(v, -0.10, ANCHOR_MAX)) for v in vals]
+    return float(np.clip(np.mean(vals), 0.0, ANCHOR_MAX)) if vals else np.nan
+
+
+def solve_implied_margin(data: dict, a: Assumptions, g: float) -> float:
+    """Operating margin at which modelled EV equals market EV, holding revenue growth at g.
+
+    The mirror image of solve_implied_growth. Useful where the price is really a bet on
+    margin recovery (depressed margins) or where today's margin is negative. NaN if no
+    margin in [M_MIN, M_MAX] reproduces the price.
+    """
+    if not np.isfinite(g):
+        return np.nan
+    target = data["ev"]
+
+    def f(m):
+        return _dcf(g, data, replace(a, margin=m)) - target
+
+    lo, hi = f(M_MIN), f(M_MAX)
+    if not (np.isfinite(lo) and np.isfinite(hi)) or lo * hi > 0:
+        return np.nan
+    return float(brentq(f, M_MIN, M_MAX, xtol=1e-7))
+
+
+# ── fit gate: can this company be read with a growth-solving reverse DCF? ─────
+
+FIT_NOTES = {
+    # hard: the model output is not meaningful, route to another lens
+    "NO_SOLUTION": "No growth rate in range reproduces the price.",
+    "LOSS_MAKING": "Operating margin is zero or negative.",
+    "ROIC_BELOW_WACC": "Incremental ROIC is below WACC, so growth destroys value in this model.",
+    "TV_OVER_100": "Terminal value exceeds 100% of modelled EV: the explicit years destroy value.",
+    # soft: usable, but read with care
+    "TV_HIGH": "Terminal value is over 90% of modelled EV: the answer leans on the terminal assumption.",
+    "S2C_DEFAULT": "Sales-to-capital fell back to the default, not measured from the company.",
+    "S2C_AT_BOUND": "Sales-to-capital sits on its clip limit, so the measured value is not trustworthy.",
+    "MARGIN_UNSTABLE": "Today's margin differs from the multi-year median by more than 3 points.",
+    "BETA_FLOORED": "Raw beta is below 0.5 and was floored, which may understate the cost of equity.",
+    "WACC_CLAMPED": "WACC hit its floor or cap.",
+    "TTM_FALLBACK": "Quarterly data incomplete; the last fiscal year is used instead of TTM.",
+}
+HARD_FLAGS = ("NO_SOLUTION", "LOSS_MAKING", "ROIC_BELOW_WACC", "TV_OVER_100")
+ROUTE_HINTS = {
+    "NO_SOLUTION": "Check inputs, then solve for the margin the price needs instead of growth.",
+    "LOSS_MAKING": "Solve for the steady-state margin the price needs at consensus growth.",
+    "ROIC_BELOW_WACC": "Value on assets or a turnaround lens; growth does not create value here.",
+    "TV_OVER_100": "The price is mostly a margin or cycle bet: test a normalised margin.",
+}
+
+
+def model_fit(r: dict) -> dict:
+    """Grade a compute_model result: 'A' clean, 'B' usable with flags, 'ROUTE' not meaningful.
+
+    Returns dict(grade, hard, soft, flags, notes, hint). `flags` is hard + soft in order,
+    `notes` maps each code to a sentence.
+    """
+    hard, soft = [], []
+    if not np.isfinite(r["implied_g"]):
+        hard.append("LOSS_MAKING" if r["margin"] <= 0 else "NO_SOLUTION")
+    if r["margin"] > 0 and r["incr_roic"] < r["wacc"]:
+        hard.append("ROIC_BELOW_WACC")
+    tv = r.get("tv_pct", np.nan)
+    if np.isfinite(tv):
+        if tv > 1.0:
+            hard.append("TV_OVER_100")
+        elif tv > 0.90:
+            soft.append("TV_HIGH")
+    if str(r.get("s2c_src", "")).startswith("default"):
+        soft.append("S2C_DEFAULT")
+    elif min(abs(r["s2c"] - S2C_MIN), abs(r["s2c"] - S2C_MAX)) < 1e-9 \
+            and str(r.get("s2c_src", "")).startswith("historical"):
+        soft.append("S2C_AT_BOUND")
+    mn = r.get("margin_norm", np.nan)
+    if not r.get("margin_overridden") and np.isfinite(mn) and abs(r["op_margin"] - mn) > 0.03:
+        soft.append("MARGIN_UNSTABLE")
+    if r.get("beta", 1.0) < 0.5:
+        soft.append("BETA_FLOORED")
+    if r["base_wacc"] <= 0.05 + 1e-9 or r["base_wacc"] >= 0.20 - 1e-9:
+        soft.append("WACC_CLAMPED")
+    if str(r.get("basis", "")).startswith("FY"):
+        soft.append("TTM_FALLBACK")
+    flags = hard + soft
+    grade = "ROUTE" if hard else ("B" if soft else "A")
+    return dict(grade=grade, hard=hard, soft=soft, flags=flags,
+                notes={c: FIT_NOTES[c] for c in flags},
+                hint=ROUTE_HINTS[hard[0]] if hard else "")
+
+
+# ── sensitivities (all centred on the live assumptions) ──────────────────────
+
+MARGIN_DELTAS = (-0.04, -0.02, 0.0, 0.02, 0.04)
+WACC_DELTAS = (-0.02, -0.01, 0.0, 0.01, 0.02)
+
+
+def _solve_at(data, a, margin=None, wacc=None) -> float:
+    m = a.margin if margin is None else margin
+    w = a.wacc if wacc is None else float(np.clip(wacc, WACC_FLOOR, WACC_CAP))
+    if m <= 0:
+        return np.nan
+    return solve_implied_growth(data, replace(a, margin=m, wacc=w))
+
+
+def sensitivity_margin(data: dict, a: Assumptions):
+    margins = [a.margin + d for d in MARGIN_DELTAS]
+    return margins, [_solve_at(data, a, margin=m) for m in margins]
+
+
+def sensitivity_wacc(data: dict, a: Assumptions):
+    waccs = [float(np.clip(a.wacc + d, WACC_FLOOR, WACC_CAP)) for d in WACC_DELTAS]
+    return waccs, [_solve_at(data, a, wacc=w) for w in waccs]
+
+
+def sensitivity_2d(data: dict, a: Assumptions):
+    """Returns (margins, waccs, matrix) where matrix[i][j] = implied CAGR at waccs[i], margins[j]."""
+    margins = [a.margin + d for d in MARGIN_DELTAS]
+    waccs = [float(np.clip(a.wacc + d, WACC_FLOOR, WACC_CAP)) for d in WACC_DELTAS]
+    matrix = [[_solve_at(data, a, margin=m, wacc=w) for m in margins] for w in waccs]
+    return margins, waccs, matrix
 
 
 # ── fair-value calculator ─────────────────────────────────────────────────────
 
-def fair_value_at_growth(g: float, data: dict, wacc: float, gn=0.025, horizon=7) -> dict:
-    ev_impl = dcf_value(g, data, wacc, gn=gn, horizon=horizon)
-    equity  = ev_impl - data["total_debt"] + data["cash"]
-    price   = equity / data["shares"] if (not np.isnan(data.get("shares", np.nan))
-                                          and data["shares"] > 0) else np.nan
-    upside  = price / data["price"] - 1 if (data.get("price", 0) > 0
-                                             and not np.isnan(price)) else np.nan
-    return dict(ev=ev_impl, equity=equity, price=price, upside=upside)
+def fair_value_at_growth(g: float, data: dict, a: Assumptions) -> dict:
+    ev_impl = _dcf(g, data, a)
+    equity = ev_impl - data["net_claims"]
+    price = equity / data["shares"]
+    return dict(ev=ev_impl, equity=equity, price=price, upside=price / data["price"] - 1)
 
 
 # ── main entry ────────────────────────────────────────────────────────────────
 
-def compute_model(data: dict, wacc_adj=0.0, gn=0.025, horizon=7) -> dict:
-    base_wacc = compute_wacc(data)
-    wacc      = float(np.clip(base_wacc + wacc_adj, 0.04, 0.25))
+def compute_model(data: dict, wacc_adj=0.0, erp=DEFAULT_ERP, gn=0.025, horizon=7,
+                  margin_override=None, tv_method="perpetuity", mid_year=True,
+                  s2c_override=None, margin_basis="ttm") -> dict:
+    """Run the reverse DCF and the supporting diagnostics.
 
-    implied_g                            = solve_implied_growth(data, wacc, gn=gn, horizon=horizon)
-    projections, pv_fcff_sum, pv_tv      = build_projections(implied_g, data, wacc, gn=gn, horizon=horizon)
-    sens_m_lbl, sens_m_val               = sensitivity_margin(data, wacc, data["op_margin"], gn=gn, horizon=horizon)
-    sens_w_lbl, sens_w_val               = sensitivity_wacc(data, base_wacc, gn=gn, horizon=horizon)
-    m_lbl_2d, w_lbl_2d, matrix_2d       = sensitivity_2d(data, base_wacc, data["op_margin"], gn=gn, horizon=horizon)
+    margin_basis: "ttm" (today's margin) or "normalised" (median of annual margins).
+    margin_override beats margin_basis. s2c_override replaces the measured sales-to-capital.
+    """
+    if s2c_override is not None:
+        data = {**data, "s2c": float(s2c_override), "s2c_src": "user override"}
+    base_wacc, wacc_parts = compute_wacc(data, erp)
+    wacc = float(np.clip(base_wacc + wacc_adj, WACC_FLOOR, WACC_CAP))
+    norm = data.get("margin_norm", np.nan)
+    if margin_override is not None:
+        margin, margin_src = margin_override, "override"
+    elif margin_basis == "normalised" and np.isfinite(norm):
+        margin, margin_src = norm, f"normalised ({data.get('margin_norm_years', 0)}-yr median)"
+    else:
+        margin, margin_src = data["op_margin"], "TTM" if str(data["basis"]).startswith("TTM") else "last FY"
+    a = Assumptions(wacc=wacc, margin=margin, gn=gn, horizon=horizon,
+                    tv_method=tv_method, mid_year=mid_year)
 
-    def safe_cagr(pair):
-        if pair is None: return np.nan
-        end, start, yrs = pair
-        return _cagr(end, start, yrs)
+    warn = list(data.get("warnings", []))
+    if a.gn_eff < gn:
+        warn.append(f"Terminal growth capped at {a.gn_eff:.1%} (must stay below WACC).")
+    if data["s2c_src"].startswith("default"):
+        warn.append(f"Sales-to-capital set to {DEFAULT_S2C:.1f}x ({data['s2c_src']}).")
+    if data["rf_src"] == "default":
+        warn.append(f"Live 10Y yield unavailable; risk-free rate set to {DEFAULT_RF:.2%}.")
+    if margin_override is None and np.isfinite(norm) and abs(data["op_margin"] - norm) > 0.03:
+        warn.append(
+            f"Today's operating margin ({data['op_margin']:.1%}) differs from its "
+            f"{data.get('margin_norm_years', 0)}-year median ({norm:.1%}). The implied growth "
+            "rate is very sensitive to this choice: compare the margin basis in the sidebar.")
 
-    total_ev = pv_fcff_sum + pv_tv
+    roic = incremental_roic(data, margin)
+    if margin > 0 and roic < wacc:
+        warn.append(
+            f"Incremental ROIC ({roic:.1%}) is below WACC ({wacc:.1%}): growth destroys value "
+            "under these assumptions, so higher growth lowers the model value. Read the implied "
+            "growth rate with care.")
 
-    return dict(
-        **{k: data[k] for k in data},              # pass all raw fields through
-        base_wacc=base_wacc, wacc=wacc, wacc_adj=wacc_adj, gn=gn, horizon=horizon,
-        implied_g=implied_g,
-        pv_fcff_sum=pv_fcff_sum, pv_tv=pv_tv, total_ev_model=total_ev,
-        tv_pct=pv_tv / total_ev if total_ev > 0 else np.nan,
-        projections=projections,
-        sens_m_lbl=sens_m_lbl, sens_m_val=sens_m_val,
-        sens_w_lbl=sens_w_lbl, sens_w_val=sens_w_val,
-        m_lbl_2d=m_lbl_2d, w_lbl_2d=w_lbl_2d, matrix_2d=matrix_2d,
-        cagr3=safe_cagr(data["rev3"]),
-        cagr5=safe_cagr(data["rev5"]),
-    )
+    implied_g = solve_implied_growth(data, a)
+    solve_note = "" if np.isfinite(implied_g) else solve_failure_reason(data, a)
+
+    if np.isfinite(implied_g):
+        projections, pv_fcff_sum, pv_tv = build_projections(implied_g, data, a)
+        total_ev = pv_fcff_sum + pv_tv
+        tv_pct = pv_tv / total_ev if total_ev > 0 else np.nan
+    else:
+        projections, pv_fcff_sum, pv_tv, total_ev, tv_pct = None, np.nan, np.nan, np.nan, np.nan
+
+    if np.isfinite(tv_pct) and tv_pct > 1.0:
+        warn.append(
+            f"Terminal value is {tv_pct:.0%} of modelled EV. Above 100% means the explicit "
+            "years destroy value, so the implied growth rate is a degenerate answer, not a forecast.")
+    elif np.isfinite(tv_pct) and tv_pct > 0.90:
+        warn.append(f"Terminal value is {tv_pct:.0%} of modelled EV: the result leans on the terminal assumption.")
+
+    # Earnings power value: what the business is worth if it never grows (RONIC = WACC).
+    nopat0 = data["base_rev"] * margin * (1 - data["tax_rate"])
+    ev = data["ev"]
+    valid = margin > 0 and ev > 0
+    epv = nopat0 / wacc if valid else np.nan
+    epv_ev = epv / ev if valid else np.nan
+    growth_dependence = 1 - epv_ev if valid else np.nan      # share of EV that needs growth
+    nopat_yield = nopat0 / ev if valid else np.nan
+
+    # The mirror question: what margin does the price need at a plausible growth rate?
+    g_anchor = anchor_growth(data)
+    implied_margin = solve_implied_margin(data, a, g_anchor)
+
+    sens_m_x, sens_m_val = sensitivity_margin(data, a)
+    sens_w_x, sens_w_val = sensitivity_wacc(data, a)
+    heat_m, heat_w, heat = sensitivity_2d(data, a)
+
+    out = {**data, **dict(
+        assumptions=a, base_wacc=base_wacc, wacc=wacc, wacc_parts=wacc_parts,
+        margin=margin, margin_src=margin_src, margin_overridden=margin_override is not None,
+        incr_roic=roic,
+        implied_g=implied_g, solve_note=solve_note,
+        projections=projections, pv_fcff_sum=pv_fcff_sum, pv_tv=pv_tv,
+        total_ev_model=total_ev, tv_pct=tv_pct,
+        epv=epv, epv_ev=epv_ev, growth_dependence=growth_dependence, nopat_yield=nopat_yield,
+        g_anchor=g_anchor, implied_margin=implied_margin,
+        sens_m_x=sens_m_x, sens_m_val=sens_m_val,
+        sens_w_x=sens_w_x, sens_w_val=sens_w_val,
+        heat_m=heat_m, heat_w=heat_w, heat=heat,
+        warnings=warn,
+    )}
+    out["fit"] = model_fit(out)
+    return out
