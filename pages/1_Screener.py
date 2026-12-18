@@ -125,6 +125,8 @@ else:
     cfg["P/B"] = st.column_config.NumberColumn("P/B", format="%.2f")
     cfg["Fair P/B at median ROE"] = st.column_config.NumberColumn("Fair P/B at median ROE", format="%.2f")
 cfg["Rank"] = st.column_config.NumberColumn("Rank", format="%d")
+cfg["Ticker"] = st.column_config.TextColumn("Ticker", width="medium")
+cfg["Flags"] = st.column_config.TextColumn("Flags", width="large")
 cfg["Score"] = st.column_config.NumberColumn("Score", format="%.0f")
 st.dataframe(show, hide_index=True, width="stretch", height=min(40 + 35 * max(len(show), 1), 640),
              column_config=cfg)
