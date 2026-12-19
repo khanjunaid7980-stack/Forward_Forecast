@@ -63,3 +63,54 @@ def test_pending_ticker_from_screener_loads_the_name(monkeypatch):
     at.run()
     assert not at.exception
     assert "PEND" in text_of(at)
+
+
+def _slider(at, label):
+    return next(s for s in at.sidebar.slider if s.label == label)
+
+
+def test_terminal_growth_runs_from_zero_to_five_percent(monkeypatch):
+    at = run_app(monkeypatch, make_data(op_margin=0.08, base_ebit=8e9, s2c=3.0, mkt_cap=120e9))
+    sl = _slider(at, "Terminal Growth Rate (%)")
+    assert (sl.min, sl.max) == (0.0, 5.0)
+    for v in (0.0, 5.0):
+        _slider(at, "Terminal Growth Rate (%)").set_value(v).run()      # widgets are rebuilt on every run
+        assert not at.exception
+
+
+def test_forecast_horizon_offers_fifteen_years(monkeypatch):
+    at = run_app(monkeypatch, make_data(op_margin=0.08, base_ebit=8e9, s2c=3.0, mkt_cap=120e9))
+    box = next(b for b in at.sidebar.selectbox if b.label == "Forecast Horizon (years)")
+    assert list(box.options) == ["5", "7", "10", "15"]
+    box.select(15).run()
+    assert not at.exception
+    assert "15-Year Horizon" in text_of(at)
+
+
+def _in_page_order(node):
+    """Text of every element on the main page, top to bottom."""
+    out = []
+    for child in node.children.values():
+        if hasattr(child, "children") and child.children:
+            out += _in_page_order(child)
+        else:
+            v = getattr(child, "value", None)
+            if isinstance(v, str):
+                out.append(v)
+    return out
+
+
+def test_the_answer_and_model_fit_come_before_the_metric_tables(monkeypatch):
+    at = run_app(monkeypatch, make_data(op_margin=0.08, base_ebit=8e9, s2c=3.0, mkt_cap=120e9))
+    t = " ".join(_in_page_order(at.main))
+    assert t.index("Core Market Verdict") < t.index("Model fit: A") < t.index("Fair Value Calculator")
+    assert t.index("Fair Value Calculator") < t.index("Market Snapshot")
+    assert not any("Growth Assumption" in s.label for s in at.sidebar.slider)     # moved out of the sidebar
+    assert any(s.label == "Your Growth Assumption (%)" for s in at.main.slider)
+
+
+def test_perpetuity_note_explains_why_terminal_growth_barely_matters(monkeypatch):
+    at = run_app(monkeypatch, make_data(op_margin=0.08, base_ebit=8e9, s2c=3.0, mkt_cap=120e9))
+    assert any("only slightly" in c.value for c in at.sidebar.caption)
+    next(r for r in at.sidebar.radio if r.label == "Terminal Value Method").set_value("Growing (RONIC from S2C)").run()
+    assert any("far more sensitive" in c.value for c in at.sidebar.caption)
